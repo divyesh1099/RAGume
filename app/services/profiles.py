@@ -145,12 +145,17 @@ def build_profile_summaries_for_user(session: Session, user: User) -> list[dict]
         sections_ready = sum(
             1
             for available in (
-                any(overview["identity"].get(field) for field in ("full_name", "headline", "summary", "emails", "phones")),
+                any(overview["identity"].get(field) for field in ("full_name", "headline", "summary", "date_of_birth", "emails", "phones")),
                 bool(overview["skills"]),
+                bool(overview["addresses"]),
                 bool(overview["work_experience"]),
                 bool(overview["education"]),
                 bool(overview["projects"]),
+                bool(overview["awards_achievements"]),
+                bool(overview["certificates"]),
                 bool(overview["certifications"]),
+                bool(overview["courses"]),
+                bool(overview["compensation"]),
             )
             if available
         )

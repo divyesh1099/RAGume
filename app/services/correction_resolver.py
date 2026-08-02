@@ -8,13 +8,13 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import urlparse
 
-from openai import OpenAI
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.services.embeddings import cosine_similarity, correction_embedding_available, ensure_correction_embeddings
 from app.models import CanonicalValue, CorrectionRule, Profile, StructuredProfileClaim
+from app.services.openai_compat import client_available, create_settings_client
 
 try:
     from rapidfuzz import fuzz, process
@@ -233,11 +233,11 @@ def correction_arbiter_available(settings: Settings | None) -> bool:
     provider = (settings.correction_arbiter_provider or "openai").lower()
     if provider == "ollama":
         return bool(settings.ollama_arbiter_model)
-    return bool(settings.openai_api_key)
+    return client_available(settings)
 
 
-def _arbiter_client(settings: Settings) -> OpenAI:
-    return OpenAI(api_key=settings.openai_api_key)
+def _arbiter_client(settings: Settings):
+    return create_settings_client(settings)
 
 
 def _rapidfuzz_best(query: str, choices: list[str]) -> tuple[str | None, float]:

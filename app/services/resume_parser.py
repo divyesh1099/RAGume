@@ -10,12 +10,12 @@ from urllib.parse import urlparse
 import numpy as np
 import onnxruntime as ort
 from huggingface_hub import snapshot_download
-from openai import OpenAI
 from transformers import AutoConfig, AutoTokenizer
 
 from app.config import Settings
 from app.models import Document
 from app.services.claim_utils import extract_skills
+from app.services.openai_compat import client_available, create_settings_client
 from app.services.pdf_layout import extract_pdf_layout
 
 EMAIL_PATTERN = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
@@ -23,14 +23,14 @@ PHONE_PATTERN = re.compile(r"(?:\+?\d[\d()\s.-]{7,}\d)")
 URL_PATTERN = re.compile(r"https?://[^\s)>\]]+|www\.[^\s)>\]]+")
 DATE_PATTERN = re.compile(
     r"(?:(?:0?[1-9]|[12]\d|3[01])\s+)?"
-    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?\d{4}",
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?(?:19|20)\d{2}",
     flags=re.IGNORECASE,
 )
 DATE_RANGE_PATTERN = re.compile(
     r"(?:(?:0?[1-9]|[12]\d|3[01])\s+)?"
-    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?\d{4}"
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?(?:19|20)\d{2}"
     r"(?:\s*[-–to]+\s*(?:(?:present|current|now)|(?:(?:0?[1-9]|[12]\d|3[01])\s+)?"
-    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?\d{4}))?",
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?(?:19|20)\d{2}))?",
     flags=re.IGNORECASE,
 )
 DEGREE_PATTERN = re.compile(
@@ -71,6 +71,23 @@ ROLE_WORD_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 BULLET_LINE_PATTERN = re.compile(r"^(?:[•\-*]\s*)+")
+EXPERIENCE_BODY_START_PATTERN = re.compile(
+    r"\b(?:"
+    r"achieved|analyzed|architected|automated|built|collaborated|created|"
+    r"designed|developed|delivered|deployed|engineered|enhanced|implemented|"
+    r"improved|integrated|led|maintained|managed|migrated|optimized|reduced|"
+    r"refactored|resolved|scaled|spearheaded|trained|worked"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+LOCATION_HINT_PATTERN = re.compile(
+    r"\b(?:"
+    r"remote|hybrid|onsite|on-site|india|maharashtra|mumbai|navi mumbai|"
+    r"lower parel|pune|bengaluru|bangalore|delhi|new delhi|gurgaon|gurugram|"
+    r"noida|hyderabad|chennai|kolkata|ahmedabad|surat"
+    r")\b",
+    flags=re.IGNORECASE,
+)
 SECTION_ALIASES = {
     "summary": {
         "summary", "professional summary", "about", "profile", "overview",
@@ -132,18 +149,34 @@ ROLE_SEPARATORS = (" | ", " at ", " @ ", " in ")
 DEFAULT_SCHEMA = {
     "identity": {
         "full_name": None,
+        "name": {
+            "prefix": None,
+            "first_name": None,
+            "middle_name": None,
+            "last_name": None,
+            "preferred_name": None,
+        },
         "headline": None,
         "summary": None,
+        "date_of_birth": None,
         "location": None,
         "emails": [],
+        "email_addresses": [],
         "phones": [],
     },
     "skills": [],
+    "skill_details": [],
     "public_profiles": [],
+    "addresses": [],
+    "photos": [],
     "education": [],
     "work_experience": [],
     "projects": [],
+    "awards_achievements": [],
+    "certificates": [],
     "certifications": [],
+    "courses": [],
+    "compensation": [],
 }
 SKILL_HEADING_BLACKLIST = {
     "languages",
@@ -781,6 +814,154 @@ def _title_and_company_from_header(header: str, grouped_entities: dict[str, list
     return title, company
 
 
+def _location_from_date_text(value: str) -> str | None:
+    cleaned = _clean_text(value)
+    if not cleaned:
+        return None
+    match = DATE_RANGE_PATTERN.search(cleaned)
+    if match:
+        tail = _clean_text(cleaned[match.end() :]).strip(" -|,()")
+        if tail and not ROLE_WORD_PATTERN.search(tail) and not INSTITUTION_PATTERN.search(tail) and len(tail.split()) <= 5:
+            return tail
+    without_date = DATE_RANGE_PATTERN.sub("", cleaned, count=1)
+    without_date = _clean_text(without_date).strip(" -|,()")
+    if not without_date:
+        return None
+    if ROLE_WORD_PATTERN.search(without_date) or INSTITUTION_PATTERN.search(without_date):
+        return None
+    if len(without_date.split()) > 5:
+        return None
+    return without_date
+
+
+def _looks_like_location_line(value: str) -> bool:
+    cleaned = _clean_text(value).strip(" -|,()")
+    if not cleaned or DATE_PATTERN.search(cleaned):
+        return False
+    if ROLE_WORD_PATTERN.search(cleaned) or INSTITUTION_PATTERN.search(cleaned):
+        return False
+    if len(cleaned.split()) > 5:
+        return False
+    return bool("," in cleaned or LOCATION_HINT_PATTERN.search(cleaned))
+
+
+def _looks_like_experience_body_line(value: str) -> bool:
+    cleaned = _clean_text(value)
+    if not cleaned:
+        return False
+    if BULLET_LINE_PATTERN.match(cleaned):
+        return True
+    if len(cleaned) >= 70:
+        return True
+    return bool(EXPERIENCE_BODY_START_PATTERN.search(cleaned))
+
+
+def _split_title_client_suffix(value: str) -> tuple[str, str | None]:
+    cleaned = _clean_text(value).strip(" -|")
+    if "|" not in cleaned:
+        return cleaned, None
+    parts = [_clean_text(part).strip(" -|") for part in cleaned.split("|") if _clean_text(part)]
+    title = next((part for part in parts if ROLE_WORD_PATTERN.search(part) and "client" not in part.lower()), parts[0] if parts else cleaned)
+    client = None
+    for part in parts:
+        match = re.search(r"\bclient\s*:?\s*(.+)$", part, flags=re.IGNORECASE)
+        if match:
+            client = _clean_text(match.group(1)).strip(" -|")
+            break
+    return title, client or None
+
+
+def _title_before_date(value: str) -> str:
+    cleaned = _clean_text(value)
+    match = DATE_RANGE_PATTERN.search(cleaned)
+    if not match:
+        return cleaned.strip(" -|")
+    return cleaned[: match.start()].strip(" -|")
+
+
+def _valid_company_line(value: str) -> bool:
+    cleaned = _clean_text(value)
+    return bool(
+        cleaned
+        and len(cleaned) <= 160
+        and not BULLET_LINE_PATTERN.match(cleaned)
+        and not DATE_PATTERN.search(cleaned)
+        and not EMAIL_PATTERN.search(cleaned)
+        and not PHONE_PATTERN.search(cleaned)
+        and not URL_PATTERN.search(cleaned)
+        and not _looks_like_experience_body_line(cleaned)
+    )
+
+
+def _explicit_experience_header(lines: Iterable[str]) -> dict[str, Any] | None:
+    cleaned_lines = [line for line in (_clean_text(line) for line in lines) if line]
+    if len(cleaned_lines) < 3:
+        return None
+
+    first = cleaned_lines[0].strip(" -|")
+    second = cleaned_lines[1].strip(" -|")
+    if EMAIL_PATTERN.search(first) or EMAIL_PATTERN.search(second) or URL_PATTERN.search(first) or URL_PATTERN.search(second):
+        return None
+    if PHONE_PATTERN.search(first) or PHONE_PATTERN.search(second):
+        return None
+    company_first = bool(
+        _valid_company_line(first)
+        and ROLE_WORD_PATTERN.search(second)
+        and not BULLET_LINE_PATTERN.match(second)
+    )
+
+    title = second if company_first else first
+    organization = first if company_first else second
+    if (
+        not title
+        or not organization
+        or len(title) > 120
+        or len(organization) > 140
+        or BULLET_LINE_PATTERN.match(title)
+        or BULLET_LINE_PATTERN.match(organization)
+        or DATE_PATTERN.search(organization)
+        or not ROLE_WORD_PATTERN.search(title)
+        or (DATE_PATTERN.search(title) and not company_first)
+    ):
+        return None
+
+    title, client_org = _split_title_client_suffix(_title_before_date(title))
+    if client_org and client_org.lower() not in organization.lower():
+        organization = f"{organization} - {client_org}"
+
+    date_index = next(
+        (
+            index
+            for index, line in enumerate(cleaned_lines[1 if company_first else 2 : 6], start=1 if company_first else 2)
+            if DATE_PATTERN.search(line)
+            and not (EMAIL_PATTERN.search(line) or PHONE_PATTERN.search(line) or URL_PATTERN.search(line))
+        ),
+        None,
+    )
+    if date_index is None:
+        return None
+
+    start_date, end_date = _extract_date_range(cleaned_lines[date_index])
+    location = _location_from_date_text(cleaned_lines[date_index])
+    body_start = date_index + 1
+    if body_start < len(cleaned_lines) and _looks_like_location_line(cleaned_lines[body_start]):
+        location = location or cleaned_lines[body_start].strip(" -|,()")
+        body_start += 1
+
+    body_lines = cleaned_lines[body_start:]
+    if body_lines and not any(_looks_like_experience_body_line(line) for line in body_lines[:2]):
+        return None
+
+    return {
+        "title": title,
+        "organization": organization,
+        "location": location,
+        "start_date": start_date,
+        "end_date": end_date,
+        "body_lines": body_lines,
+    }
+
+
 def _parse_work_experience(
     blocks: list[dict[str, Any]],
     document_id: str,
@@ -797,7 +978,7 @@ def _parse_work_experience(
         current["highlights"] = highlights
         current["summary"] = _entry_summary(highlights)
         current["technologies"] = _unique_skill_strings([*current.get("technologies", []), *extract_skills(" ".join(highlights))])
-        if current.get("title") or current.get("organization"):
+        if current.get("title") or (current.get("organization") and (current.get("start_date") or current.get("end_date"))):
             entries.append(
                 {
                     "title": current.get("title"),
@@ -821,6 +1002,7 @@ def _parse_work_experience(
 
     for block in blocks:
         text = block["text"]
+        explicit_header = _explicit_experience_header(block.get("lines", []))
         header, body_lines = _split_header_and_body(block)
         grouped = _entities_by_type(ner_for_text(text))
         header_title, header_company = _title_and_company_from_header(header or text, grouped)
@@ -846,27 +1028,27 @@ def _parse_work_experience(
             and (header_title or header_company)
             and DATE_RANGE_PATTERN.search(text)
         )
-        looks_like_entry = bold_entry or non_bold_entry or inline_header_entry
+        looks_like_entry = explicit_header is not None or bold_entry or non_bold_entry or inline_header_entry
         if looks_like_entry:
             finalize()
-            start_date, end_date = _extract_date_range(text)
+            start_date, end_date = _extract_date_range(header or text)
             location = _best_entity(grouped, "LOCATION")
             if location and location.lower() in {"github", "linkedin", "leetcode"}:
                 location = None
             block_identifier = _block_id(block)
             current = {
-                "title": header_title,
-                "organization": header_company,
-                "location": location,
-                "start_date": start_date,
-                "end_date": end_date,
-                "body_lines": body_lines,
+                "title": explicit_header.get("title") if explicit_header else header_title,
+                "organization": explicit_header.get("organization") if explicit_header else header_company,
+                "location": explicit_header.get("location") if explicit_header else location,
+                "start_date": explicit_header.get("start_date") if explicit_header else start_date,
+                "end_date": explicit_header.get("end_date") if explicit_header else end_date,
+                "body_lines": explicit_header.get("body_lines") if explicit_header else body_lines,
                 "technologies": _unique_skill_strings(entity["text"] for entity in grouped.get("SKILL", [])),
                 "source_page": int(block.get("page") or 0),
                 "visual_group_id": _visual_group_id(block),
                 "title_block_id": block_identifier,
-                "org_block_id": block_identifier if header_company else None,
-                "date_block_id": block_identifier if start_date or end_date else None,
+                "org_block_id": block_identifier if (explicit_header or header_company) else None,
+                "date_block_id": block_identifier if (explicit_header or start_date or end_date) else None,
                 "bullet_block_ids": [],
             }
             if not current["title"] and ROLE_WORD_PATTERN.search(header or text):
@@ -1155,10 +1337,19 @@ def _coerce_schema(payload: dict[str, Any], document_id: str) -> dict[str, Any]:
     identity = merged.get("identity") or {}
     merged["identity"] = {
         "full_name": _clean_text(identity.get("full_name") or "") or None,
+        "name": {
+            "prefix": _clean_text((identity.get("name") or {}).get("prefix") or identity.get("prefix") or "") or None,
+            "first_name": _clean_text((identity.get("name") or {}).get("first_name") or identity.get("first_name") or "") or None,
+            "middle_name": _clean_text((identity.get("name") or {}).get("middle_name") or identity.get("middle_name") or "") or None,
+            "last_name": _clean_text((identity.get("name") or {}).get("last_name") or identity.get("last_name") or "") or None,
+            "preferred_name": _clean_text((identity.get("name") or {}).get("preferred_name") or identity.get("preferred_name") or "") or None,
+        },
         "headline": _clean_text(identity.get("headline") or "") or None,
         "summary": _clean_text(identity.get("summary") or "") or None,
+        "date_of_birth": _clean_text(identity.get("date_of_birth") or identity.get("dob") or "") or None,
         "location": _clean_text(identity.get("location") or "") or None,
         "emails": _unique_strings(identity.get("emails", [])),
+        "email_addresses": identity.get("email_addresses", []),
         "phones": _unique_strings(identity.get("phones", [])),
     }
     merged["skills"] = _unique_strings(merged.get("skills", []))
@@ -1182,7 +1373,7 @@ def _gpt_format_resume_json(
     document: Document,
 ) -> dict[str, Any]:
     """LLM-powered gap-fill: fix only the fields that the rule-based parser got wrong or left empty."""
-    client = OpenAI(api_key=settings.openai_api_key)
+    client = create_settings_client(settings)
 
     # Identify weak fields to focus the LLM on — avoids reprocessing already-good data
     identity = draft.get("identity", {})
@@ -1216,14 +1407,19 @@ def _gpt_format_resume_json(
         "5. For skills, merge with the draft list; remove obvious noise (single letters, prepositions).\n"
         "6. If evidence for a field is genuinely absent, keep it null/empty — do not guess.\n"
         "7. Dates: use the format found in the text (e.g. 'Jan 2021', '2021', 'June 2019 - Present').\n"
-        "8. Return valid JSON only. No markdown, no prose outside the JSON.\n\n"
+        "8. Preserve form-filling fields when present: identity.name parts, date_of_birth, email_addresses, addresses, photos, "
+        "skill_details, awards_achievements, certificates, courses, compensation, work is_current/notice_period, "
+        "education diploma/specialization/attendance_mode, and project owners/site/images.\n"
+        "9. Return valid JSON only. No markdown, no prose outside the JSON. Do not include reasoning or analysis.\n\n"
         f"Weak/missing fields that NEED attention: {', '.join(weak_fields) if weak_fields else 'none — general quality pass only'}."
     )
 
     response = client.chat.completions.create(
         model=settings.resume_formatter_model or settings.openai_model,
         temperature=0.0,
+        max_tokens=4096,
         response_format={"type": "json_object"},
+        timeout=90.0,
         messages=[
             {"role": "system", "content": system_prompt},
             {
@@ -1290,6 +1486,39 @@ def _build_validation(
             if key != "__header__"
         },
     }
+
+
+def _gpt_refinement_is_safe(
+    *,
+    draft: dict[str, Any],
+    refined: dict[str, Any],
+    section_blocks: dict[str, list[dict[str, Any]]],
+    local_mode: str,
+    gpt_mode: str,
+) -> tuple[bool, str | None]:
+    local_validation = _build_validation(draft, section_blocks, local_mode)
+    refined_validation = _build_validation(refined, section_blocks, gpt_mode)
+    local_score = int(local_validation.get("score") or 0)
+    refined_score = int(refined_validation.get("score") or 0)
+
+    local_identity = draft.get("identity") or {}
+    refined_identity = refined.get("identity") or {}
+    identity_fields = ("full_name", "emails", "phones")
+    regressed_fields = [
+        field
+        for field in identity_fields
+        if local_identity.get(field) and not refined_identity.get(field)
+    ]
+    if regressed_fields:
+        return False, f"GPT formatter dropped existing identity fields: {', '.join(regressed_fields)}."
+
+    if refined_score < local_score:
+        return False, f"GPT formatter lowered validation score from {local_score} to {refined_score}."
+
+    if local_score >= 50 and refined_score == 0:
+        return False, "GPT formatter returned an empty or unusable profile."
+
+    return True, None
 
 
 def parse_resume_document(document: Document, settings: Settings) -> tuple[dict[str, Any], str, list[str], dict[str, Any]]:
@@ -1374,7 +1603,7 @@ def parse_resume_document(document: Document, settings: Settings) -> tuple[dict[
     draft = _coerce_schema(draft, document.id)
 
     mode = "openresume_ner_local"
-    if settings.enable_resume_gpt_formatter and settings.openai_api_key:
+    if settings.enable_resume_gpt_formatter and client_available(settings):
         section_text_map = {
             key: "\n\n".join(block["text"] for block in value)
             for key, value in section_blocks.items()
@@ -1382,8 +1611,19 @@ def parse_resume_document(document: Document, settings: Settings) -> tuple[dict[
         }
         try:
             refined = _gpt_format_resume_json(draft, section_text_map, settings, document)
-            draft = _coerce_schema(refined, document.id)
-            mode = "openresume_ner_gpt"
+            refined = _coerce_schema(refined, document.id)
+            safe, reason = _gpt_refinement_is_safe(
+                draft=draft,
+                refined=refined,
+                section_blocks=section_blocks,
+                local_mode=mode,
+                gpt_mode="openresume_ner_gpt",
+            )
+            if safe:
+                draft = refined
+                mode = "openresume_ner_gpt"
+            else:
+                warnings.append(f"GPT resume formatter output was rejected; local formatter was used instead. {reason}")
         except Exception as exc:
             warnings.append(f"GPT resume formatter failed with {exc.__class__.__name__}; local formatter was used instead.")
 

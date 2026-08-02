@@ -5,13 +5,13 @@ from collections import defaultdict
 from typing import Any
 from urllib.parse import urlparse
 
-from openai import OpenAI
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.models import Document, Profile, User
 from app.services.claim_utils import extract_skills
+from app.services.openai_compat import client_available, create_settings_client
 from app.services.parser_backends import parse_resume_with_backend, resolve_resume_parser_backend
 
 EMAIL_PATTERN = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
@@ -19,8 +19,8 @@ PHONE_PATTERN = re.compile(r"(?:\+?\d[\d\s().-]{7,}\d)")
 URL_PATTERN = re.compile(r"https?://[^\s)>\]]+|www\.[^\s)>\]]+")
 SECTION_HEADING_PATTERN = re.compile(r"^[A-Za-z][A-Za-z /&+-]{1,40}:?$")
 DATE_RANGE_PATTERN = re.compile(
-    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?\d{4}"
-    r"(?:\s*[-–to]+\s*(?:(?:present|current)|(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?\d{4}))?",
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?(?:19|20)\d{2}"
+    r"(?:\s*[-–to]+\s*(?:(?:present|current)|(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+)?(?:19|20)\d{2}))?",
     flags=re.IGNORECASE,
 )
 DEGREE_PATTERN = re.compile(
@@ -163,12 +163,21 @@ DOCUMENT_ROLE_PRIORITY = {
 def _default_identity() -> dict[str, Any]:
     return {
         "full_name": None,
+        "name": {
+            "prefix": None,
+            "first_name": None,
+            "middle_name": None,
+            "last_name": None,
+            "preferred_name": None,
+        },
         "headline": None,
         "summary": None,
         "current_position": None,
         "target_headline": None,
+        "date_of_birth": None,
         "location": None,
         "emails": [],
+        "email_addresses": [],
         "phones": [],
     }
 
@@ -178,10 +187,17 @@ def _default_overview_data() -> dict[str, Any]:
         "identity": _default_identity(),
         "skills": [],
         "public_profiles": [],
+        "addresses": [],
+        "photos": [],
         "education": [],
         "work_experience": [],
         "projects": [],
+        "awards_achievements": [],
+        "certificates": [],
         "certifications": [],
+        "courses": [],
+        "compensation": [],
+        "skill_details": [],
         "profile_focus": None,
         "profile_view": None,
         "available_views": [],
@@ -412,19 +428,22 @@ def _unique_strings(values: list[str]) -> list[str]:
     return unique
 
 
-def _unique_links(links: list[dict[str, str]]) -> list[dict[str, str]]:
+def _unique_links(links: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
-    unique: list[dict[str, str]] = []
+    unique: list[dict[str, Any]] = []
     for item in links:
         url = _normalize_url(item.get("url", ""))
         if not url or url.lower() in seen:
             continue
-        unique.append(
-            {
-                "label": _clean_line(item.get("label") or "Link"),
-                "url": url,
-            }
-        )
+        normalized = {
+            "label": _clean_line(item.get("label") or item.get("site_name") or "Link"),
+            "url": url,
+        }
+        for key in ("site_name", "title", "username", "profile_type"):
+            value = _normalize_text_field(item.get(key))
+            if value:
+                normalized[key] = value
+        unique.append(normalized)
         seen.add(url.lower())
     return unique
 
@@ -436,21 +455,211 @@ def _normalize_text_field(value: Any) -> str | None:
     return cleaned or None
 
 
+def _normalize_bool_field(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    lowered = str(value).strip().lower()
+    if lowered in {"true", "yes", "y", "1", "present", "current", "ongoing"}:
+        return True
+    if lowered in {"false", "no", "n", "0"}:
+        return False
+    return None
+
+
+def _normalize_number_field(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _string_values(value: Any) -> list[str]:
+    return [str(item) for item in _as_list(value)]
+
+
+def _normalize_identity_name(value: dict[str, Any] | None) -> dict[str, Any]:
+    raw = value if isinstance(value, dict) else {}
+    return {
+        "prefix": _normalize_text_field(raw.get("prefix")),
+        "first_name": _normalize_text_field(raw.get("first_name")),
+        "middle_name": _normalize_text_field(raw.get("middle_name")),
+        "last_name": _normalize_text_field(raw.get("last_name")),
+        "preferred_name": _normalize_text_field(raw.get("preferred_name")),
+    }
+
+
+def _normalize_email_addresses(values: list[Any]) -> list[dict[str, str]]:
+    seen: set[str] = set()
+    normalized: list[dict[str, str]] = []
+    for item in values:
+        if isinstance(item, dict):
+            email = _normalize_text_field(item.get("email") or item.get("value"))
+            label = _normalize_text_field(item.get("label") or item.get("title") or item.get("type"))
+        else:
+            email = _normalize_text_field(item)
+            label = None
+        if not email or email.lower() in seen:
+            continue
+        normalized.append({"label": label or "Email", "email": email})
+        seen.add(email.lower())
+    return normalized
+
+
+def _normalize_named_records(items: list[Any], *, default_type: str | None = None) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        raw = item if isinstance(item, dict) else {"name": item}
+        record = {
+            "name": _normalize_text_field(raw.get("name") or raw.get("title")),
+            "link": _normalize_text_field(raw.get("link") or raw.get("url")),
+            "issuer": _normalize_text_field(raw.get("issuer") or raw.get("given_by") or raw.get("organization")),
+            "given_by": _normalize_text_field(raw.get("given_by") or raw.get("issuer") or raw.get("organization")),
+            "date": _normalize_text_field(raw.get("date") or raw.get("date_of_achievement") or raw.get("start_date")),
+            "valid_from": _normalize_text_field(raw.get("valid_from") or raw.get("start_date")),
+            "valid_until": _normalize_text_field(raw.get("valid_until") or raw.get("validity") or raw.get("end_date")),
+            "details": _normalize_text_field(raw.get("details") or raw.get("summary") or raw.get("description")),
+            "credential_id": _normalize_text_field(raw.get("credential_id")),
+            "record_type": _normalize_text_field(raw.get("record_type") or default_type),
+            "source_document_ids": _unique_strings(_string_values(raw.get("source_document_ids"))),
+        }
+        if not any(record.get(key) for key in ("name", "link", "issuer", "details")):
+            continue
+        key = json.dumps(record, sort_keys=True).lower()
+        if key in seen:
+            continue
+        normalized.append(record)
+        seen.add(key)
+    return normalized
+
+
+def _normalize_skill_details(items: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        raw = item if isinstance(item, dict) else {"name": item}
+        name = _normalize_text_field(raw.get("name") or raw.get("skill_name"))
+        if not name or name.lower() in seen:
+            continue
+        proficiency = _normalize_number_field(raw.get("proficiency") or raw.get("proficiency_out_of_10"))
+        normalized.append(
+            {
+                "name": name,
+                "details": _normalize_text_field(raw.get("details") or raw.get("detail")),
+                "proficiency_out_of_10": max(0.0, min(10.0, proficiency)) if proficiency is not None else None,
+                "category": _normalize_text_field(raw.get("category")),
+                "source_document_ids": _unique_strings(_string_values(raw.get("source_document_ids"))),
+            }
+        )
+        seen.add(name.lower())
+    return normalized
+
+
+def _normalize_addresses(items: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        record = {
+            "label": _normalize_text_field(item.get("label") or item.get("type")),
+            "country": _normalize_text_field(item.get("country")),
+            "state_province": _normalize_text_field(item.get("state_province") or item.get("state") or item.get("province")),
+            "city": _normalize_text_field(item.get("city")),
+            "zip_code": _normalize_text_field(item.get("zip_code") or item.get("postal_code") or item.get("pincode")),
+            "local_area": _normalize_text_field(item.get("local_area") or item.get("local_area_details")),
+            "street_address": _normalize_text_field(item.get("street_address") or item.get("address_line")),
+            "room_flat_floor": _normalize_text_field(item.get("room_flat_floor") or item.get("room_no") or item.get("flat_no") or item.get("floor_no")),
+            "building_number": _normalize_text_field(item.get("building_number") or item.get("building_no")),
+            "nearby_landmark": _normalize_text_field(item.get("nearby_landmark") or item.get("landmark")),
+            "residence_start_date": _normalize_text_field(item.get("residence_start_date") or item.get("start_date")),
+            "residence_end_date": _normalize_text_field(item.get("residence_end_date") or item.get("end_date")),
+            "source_document_ids": _unique_strings(_string_values(item.get("source_document_ids"))),
+        }
+        if any(record.get(key) for key in ("country", "state_province", "city", "zip_code", "local_area", "street_address")):
+            normalized.append(record)
+    return normalized
+
+
+def _normalize_photos(items: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        raw = item if isinstance(item, dict) else {"url": item}
+        url = _normalize_text_field(raw.get("url") or raw.get("link"))
+        file_id = _normalize_text_field(raw.get("file_id") or raw.get("file"))
+        if not url and not file_id:
+            continue
+        key = (url or file_id or "").lower()
+        if key in seen:
+            continue
+        normalized.append(
+            {
+                "label": _normalize_text_field(raw.get("label") or raw.get("title")),
+                "url": url,
+                "file_id": file_id,
+                "source_document_ids": _unique_strings(_string_values(raw.get("source_document_ids"))),
+            }
+        )
+        seen.add(key)
+    return normalized
+
+
+def _normalize_compensation(items: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        record = {
+            "label": _normalize_text_field(item.get("label") or item.get("type") or "current"),
+            "currency": _normalize_text_field(item.get("currency")),
+            "fixed_amount": _normalize_number_field(item.get("fixed_amount") or item.get("fixed") or item.get("current_salary_fixed")),
+            "variable_amount": _normalize_number_field(item.get("variable_amount") or item.get("variable") or item.get("current_salary_variable")),
+            "esops": _normalize_text_field(item.get("esops") or item.get("esop") or item.get("current_salary_esops")),
+            "joining_bonus": _normalize_number_field(item.get("joining_bonus")),
+            "start_date": _normalize_text_field(item.get("start_date")),
+            "end_date": _normalize_text_field(item.get("end_date")),
+            "expected": _normalize_bool_field(item.get("expected")),
+            "notes": _normalize_text_field(item.get("notes") or item.get("details")),
+            "source_document_ids": _unique_strings(_string_values(item.get("source_document_ids"))),
+        }
+        if any(record.get(key) for key in ("currency", "fixed_amount", "variable_amount", "esops", "joining_bonus", "notes")):
+            normalized.append(record)
+    return normalized
+
+
 def _normalize_identity(value: dict[str, Any] | None) -> dict[str, Any]:
     identity = _default_identity()
-    raw = value or {}
+    raw = value if isinstance(value, dict) else {}
     identity["full_name"] = _normalize_text_field(raw.get("full_name"))
+    identity["name"] = _normalize_identity_name(raw.get("name") if isinstance(raw.get("name"), dict) else raw)
     identity["headline"] = _normalize_text_field(raw.get("headline"))
     identity["summary"] = _normalize_text_field(raw.get("summary"))
     identity["current_position"] = _normalize_text_field(raw.get("current_position"))
     identity["target_headline"] = _normalize_text_field(raw.get("target_headline"))
+    identity["date_of_birth"] = _normalize_text_field(raw.get("date_of_birth") or raw.get("dob"))
     identity["location"] = _normalize_text_field(raw.get("location"))
-    identity["emails"] = _unique_strings([str(item) for item in raw.get("emails", [])])
-    identity["phones"] = _unique_strings([str(item) for item in raw.get("phones", [])])
+    email_addresses = _normalize_email_addresses([*(raw.get("emails") or []), *(raw.get("email_addresses") or [])])
+    identity["email_addresses"] = email_addresses
+    identity["emails"] = _unique_strings([item["email"] for item in email_addresses])
+    identity["phones"] = _unique_strings(_string_values(raw.get("phones")))
     return identity
 
 
 def _normalize_source_document(item: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        item = {}
     return {
         "document_id": _normalize_text_field(item.get("document_id")) or "",
         "filename": _normalize_text_field(item.get("filename")) or "Unknown document",
@@ -458,56 +667,85 @@ def _normalize_source_document(item: dict[str, Any]) -> dict[str, Any]:
         "document_role": _normalize_text_field(item.get("document_role")),
         "profile_focus": _normalize_text_field(item.get("profile_focus")),
         "source_quality": float(item.get("source_quality")) if item.get("source_quality") is not None else None,
-        "signals": _unique_strings([str(signal) for signal in item.get("signals", [])]),
+        "signals": _unique_strings(_string_values(item.get("signals"))),
     }
 
 
 def _normalize_item_list(items: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         normalized_item = {
             "title": _normalize_text_field(item.get("title")),
             "organization": _normalize_text_field(item.get("organization")),
+            "company_name": _normalize_text_field(item.get("company_name") or item.get("company")),
+            "roles": _unique_strings(_string_values(item.get("roles"))),
             "institution": _normalize_text_field(item.get("institution")),
+            "institute_name": _normalize_text_field(item.get("institute_name") or item.get("name_of_institute")),
+            "university_name": _normalize_text_field(item.get("university_name") or item.get("name_of_university")),
             "degree": _normalize_text_field(item.get("degree")),
+            "degree_type": _normalize_text_field(item.get("degree_type")),
+            "diploma": _normalize_text_field(item.get("diploma")),
             "field_of_study": _normalize_text_field(item.get("field_of_study")),
+            "specialization": _normalize_text_field(item.get("specialization")),
             "name": _normalize_text_field(item.get("name")),
             "issuer": _normalize_text_field(item.get("issuer")),
+            "given_by": _normalize_text_field(item.get("given_by")),
+            "link": _normalize_text_field(item.get("link") or item.get("url")),
             "location": _normalize_text_field(item.get("location")),
+            "attendance_mode": _normalize_text_field(item.get("attendance_mode") or item.get("mode")),
             "start_date": _normalize_text_field(item.get("start_date")),
             "end_date": _normalize_text_field(item.get("end_date")),
+            "date": _normalize_text_field(item.get("date") or item.get("date_of_achievement")),
+            "valid_from": _normalize_text_field(item.get("valid_from")),
+            "valid_until": _normalize_text_field(item.get("valid_until") or item.get("validity")),
+            "is_current": _normalize_bool_field(item.get("is_current") or item.get("still_working_there") or item.get("still_going_on")),
+            "expected_end_date": _normalize_text_field(item.get("expected_end_date") or item.get("expected_opt_date")),
+            "notice_period": _normalize_text_field(item.get("notice_period")),
             "summary": _normalize_text_field(item.get("summary")),
+            "description": _normalize_text_field(item.get("description") or item.get("details")),
+            "details": _normalize_text_field(item.get("details") or item.get("description") or item.get("summary")),
             "credential_id": _normalize_text_field(item.get("credential_id")),
-            "technologies": _unique_strings([str(value) for value in item.get("technologies", [])]),
-            "highlights": _unique_strings([str(value) for value in item.get("highlights", [])]),
-            "links": _unique_strings([str(value) for value in item.get("links", [])]),
-            "source_document_ids": _unique_strings([str(value) for value in item.get("source_document_ids", [])]),
+            "project_owner": _normalize_text_field(item.get("project_owner")),
+            "project_owners": _unique_strings(_string_values(item.get("project_owners"))),
+            "project_site": _normalize_text_field(item.get("project_site") or item.get("site") or item.get("link")),
+            "is_self_owned": _normalize_bool_field(item.get("is_self_owned") or item.get("self_owned")),
+            "technologies": _unique_strings(_string_values(item.get("technologies"))),
+            "skills": _unique_strings(_string_values(item.get("skills"))),
+            "highlights": _unique_strings(_string_values(item.get("highlights"))),
+            "awards_achievements": _normalize_named_records(_as_list(item.get("awards_achievements") or item.get("awards") or item.get("achievements")), default_type="award_achievement"),
+            "certificates": _normalize_named_records(_as_list(item.get("certificates")), default_type="certificate"),
+            "certifications": _normalize_named_records(_as_list(item.get("certifications")), default_type="certification"),
+            "images": _normalize_photos(_as_list(item.get("images") or item.get("photos"))),
+            "links": _unique_strings(_string_values(item.get("links"))),
+            "source_document_ids": _unique_strings(_string_values(item.get("source_document_ids"))),
             "source_page": item.get("source_page"),
             "visual_group_id": _normalize_text_field(item.get("visual_group_id")),
             "title_block_id": _normalize_text_field(item.get("title_block_id")),
             "org_block_id": _normalize_text_field(item.get("org_block_id")),
             "date_block_id": _normalize_text_field(item.get("date_block_id")),
-            "bullet_block_ids": _unique_strings([str(value) for value in item.get("bullet_block_ids", [])]),
-            "link_types": _unique_strings([str(value) for value in item.get("link_types", [])]),
+            "bullet_block_ids": _unique_strings(_string_values(item.get("bullet_block_ids"))),
+            "link_types": _unique_strings(_string_values(item.get("link_types"))),
         }
 
         if kind == "education":
             key_fields = [
-                normalized_item["institution"],
+                normalized_item["institution"] or normalized_item["institute_name"] or normalized_item["university_name"],
                 normalized_item["degree"],
-                normalized_item["field_of_study"],
+                normalized_item["field_of_study"] or normalized_item["specialization"] or normalized_item["diploma"],
             ]
         elif kind == "work_experience":
             key_fields = [
                 normalized_item["title"],
-                normalized_item["organization"],
+                normalized_item["organization"] or normalized_item["company_name"],
                 normalized_item["start_date"],
                 normalized_item["end_date"],
             ]
         elif kind == "projects":
             key_fields = [
                 normalized_item["name"],
-                normalized_item["summary"],
+                normalized_item["summary"] or normalized_item["description"],
             ]
         else:
             key_fields = [
@@ -526,15 +764,32 @@ def _normalize_overview_data(value: dict[str, Any] | None) -> dict[str, Any]:
     data = _default_overview_data()
     raw = value or {}
     data["identity"] = _normalize_identity(raw.get("identity"))
-    data["skills"] = _unique_strings([str(item) for item in raw.get("skills", [])])
-    data["public_profiles"] = _unique_links(list(raw.get("public_profiles", [])))
-    data["education"] = _normalize_item_list(list(raw.get("education", [])), "education")
-    data["work_experience"] = _normalize_item_list(list(raw.get("work_experience", [])), "work_experience")
-    data["projects"] = _normalize_item_list(list(raw.get("projects", [])), "projects")
-    data["certifications"] = _normalize_item_list(list(raw.get("certifications", [])), "certifications")
+    raw_skills = _as_list(raw.get("skills"))
+    skill_names: list[str] = []
+    for item in raw_skills:
+        if isinstance(item, dict):
+            name = item.get("name") or item.get("skill_name")
+            if name:
+                skill_names.append(str(name))
+        elif item:
+            skill_names.append(str(item))
+    data["skills"] = _unique_strings(skill_names)
+    data["skill_details"] = _normalize_skill_details([*raw_skills, *_as_list(raw.get("skill_details") or raw.get("skills_detailed"))])
+    data["skills"] = _unique_strings([*data["skills"], *[item["name"] for item in data["skill_details"]]])
+    data["public_profiles"] = _unique_links(_as_list(raw.get("public_profiles")))
+    data["addresses"] = _normalize_addresses(_as_list(raw.get("addresses")))
+    data["photos"] = _normalize_photos(_as_list(raw.get("photos") or raw.get("candidate_photos")))
+    data["education"] = _normalize_item_list(_as_list(raw.get("education")), "education")
+    data["work_experience"] = _normalize_item_list(_as_list(raw.get("work_experience")), "work_experience")
+    data["projects"] = _normalize_item_list(_as_list(raw.get("projects")), "projects")
+    data["awards_achievements"] = _normalize_named_records(_as_list(raw.get("awards_achievements") or raw.get("awards") or raw.get("achievements")), default_type="award_achievement")
+    data["certificates"] = _normalize_named_records(_as_list(raw.get("certificates")), default_type="certificate")
+    data["certifications"] = _normalize_item_list(_as_list(raw.get("certifications")), "certifications")
+    data["courses"] = _normalize_named_records(_as_list(raw.get("courses")), default_type="course")
+    data["compensation"] = _normalize_compensation(_as_list(raw.get("compensation") or raw.get("salary") or raw.get("salaries")))
     data["profile_focus"] = _normalize_text_field(raw.get("profile_focus"))
     data["profile_view"] = _normalize_text_field(raw.get("profile_view"))
-    data["available_views"] = _unique_strings([str(item) for item in raw.get("available_views", [])])
+    data["available_views"] = _unique_strings(_string_values(raw.get("available_views")))
     data["mode_summaries"] = {
         _normalize_text_field(key) or "default": _normalize_text_field(value) or ""
         for key, value in dict(raw.get("mode_summaries") or {}).items()
@@ -566,9 +821,13 @@ def _normalize_profile_container(value: dict[str, Any] | None) -> dict[str, Any]
     if "identity" in manual:
         normalized_manual["identity"] = _normalize_identity(manual.get("identity"))
     if "skills" in manual:
-        normalized_manual["skills"] = _unique_strings([str(item) for item in manual.get("skills", [])])
+        normalized_manual["skills"] = _unique_strings(_string_values(manual.get("skills")))
     if "public_profiles" in manual:
-        normalized_manual["public_profiles"] = _unique_links(list(manual.get("public_profiles", [])))
+        normalized_manual["public_profiles"] = _unique_links(_as_list(manual.get("public_profiles")))
+    if "addresses" in manual:
+        normalized_manual["addresses"] = _normalize_addresses(_as_list(manual.get("addresses")))
+    if "compensation" in manual:
+        normalized_manual["compensation"] = _normalize_compensation(_as_list(manual.get("compensation")))
     container["manual"] = normalized_manual
     return container
 
@@ -580,11 +839,16 @@ def _overview_has_content(value: dict[str, Any] | None) -> bool:
     return any(
         (
             any(identity.get(field) for field in ("full_name", "headline", "summary", "emails", "phones")),
+            bool(value.get("addresses")),
             bool(value.get("skills")),
             bool(value.get("work_experience")),
             bool(value.get("education")),
             bool(value.get("projects")),
+            bool(value.get("awards_achievements")),
+            bool(value.get("certificates")),
             bool(value.get("certifications")),
+            bool(value.get("courses")),
+            bool(value.get("compensation")),
         )
     )
 
@@ -627,6 +891,8 @@ def profile_overview_payload(
 
     skills = manual["skills"] if "skills" in manual else list(base["skills"])
     public_profiles = manual["public_profiles"] if "public_profiles" in manual else list(base["public_profiles"])
+    addresses = manual["addresses"] if "addresses" in manual else list(base["addresses"])
+    compensation = manual["compensation"] if "compensation" in manual else list(base["compensation"])
 
     return {
         "profile_id": profile.id,
@@ -636,11 +902,18 @@ def profile_overview_payload(
         "profile_view": resolved_view or base.get("profile_view") or base.get("profile_focus"),
         "identity": identity,
         "skills": skills,
+        "skill_details": list(base["skill_details"]),
         "public_profiles": public_profiles,
+        "addresses": addresses,
+        "photos": list(base["photos"]),
         "education": list(base["education"]),
         "work_experience": list(base["work_experience"]),
         "projects": list(base["projects"]),
+        "awards_achievements": list(base["awards_achievements"]),
+        "certificates": list(base["certificates"]),
         "certifications": list(base["certifications"]),
+        "courses": list(base["courses"]),
+        "compensation": compensation,
         "available_views": list(base.get("available_views") or compiled_views.keys()),
         "mode_summaries": dict(base.get("mode_summaries") or {}),
         "source_documents": list(base["source_documents"]),
@@ -1014,7 +1287,7 @@ def heuristic_extract_profile_insights(text: str, filename: str, document_id: st
 
 
 def llm_extract_profile_insights(text: str, filename: str, document_id: str, settings: Settings) -> dict[str, Any]:
-    client = OpenAI(api_key=settings.openai_api_key)
+    client = create_settings_client(settings)
     prompt_text = text[:14000]
 
     response = client.chat.completions.create(
@@ -1027,12 +1300,22 @@ def llm_extract_profile_insights(text: str, filename: str, document_id: str, set
                 "content": (
                     "Extract structured resume/profile information from evidence. "
                     "Use only details explicitly supported by the text. "
-                    "Return JSON with keys: identity, skills, public_profiles, education, work_experience, projects, certifications. "
-                    "identity must include full_name, headline, summary, location, emails, phones. "
-                    "For work_experience use title, organization, location, start_date, end_date, summary, highlights. "
-                    "For education use institution, degree, field_of_study, start_date, end_date, summary. "
-                    "For projects use name, summary, technologies, links. "
-                    "For certifications use name, issuer, start_date, credential_id, summary. "
+                    "Return JSON with keys: identity, skills, skill_details, public_profiles, addresses, photos, "
+                    "education, work_experience, projects, awards_achievements, certificates, certifications, courses, compensation. "
+                    "identity must include full_name, name {prefix, first_name, middle_name, last_name, preferred_name}, "
+                    "headline, summary, date_of_birth, location, emails, email_addresses, phones. "
+                    "email_addresses items use label and email. public_profiles items use site_name, label, title, url. "
+                    "addresses items use country, state_province, city, zip_code, local_area, street_address, "
+                    "room_flat_floor, building_number, residence_start_date, residence_end_date, nearby_landmark. "
+                    "skill_details items use name, details, proficiency_out_of_10. "
+                    "For work_experience use company_name, organization, title, roles, location, start_date, end_date, "
+                    "is_current, expected_end_date, notice_period, summary, description, highlights, awards_achievements, certificates, certifications. "
+                    "For education use institute_name, university_name, institution, degree, degree_type, diploma, "
+                    "field_of_study, specialization, attendance_mode, location, start_date, end_date, summary, awards_achievements, certificates, certifications. "
+                    "For projects use name, project_owners, project_site, start_date, end_date, is_current, description, summary, "
+                    "skills, technologies, links, images, awards_achievements, certificates, certifications, organization, is_self_owned. "
+                    "For awards_achievements/certificates/certifications/courses use name, link, date, given_by, issuer, valid_from, valid_until, details, credential_id. "
+                    "For compensation use label, currency, fixed_amount, variable_amount, esops, joining_bonus, start_date, end_date, expected, notes. "
                     "Do not invent values. Use empty arrays when absent."
                 ),
             },
@@ -1091,7 +1374,7 @@ def extract_document_profile_insights(
 
     mode = "heuristic"
 
-    if settings.enable_llm_extractor and settings.openai_api_key:
+    if settings.enable_llm_extractor and client_available(settings):
         try:
             insights = llm_extract_profile_insights(
                 text=document.extracted_text,
@@ -1190,8 +1473,13 @@ def _pick_scored_text(values: list[tuple[str, float]]) -> str | None:
 def _merge_identity(target: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
     merged = _normalize_identity(target)
     normalized_source = _normalize_identity(source)
-    for field in ("full_name", "headline", "summary", "location"):
+    for field in ("full_name", "headline", "summary", "current_position", "target_headline", "date_of_birth", "location"):
         merged[field] = _pick_identity_text(merged.get(field), normalized_source.get(field), field=field)
+    merged["name"] = {
+        key: _pick_identity_text(merged.get("name", {}).get(key), normalized_source.get("name", {}).get(key), field="name")
+        for key in ("prefix", "first_name", "middle_name", "last_name", "preferred_name")
+    }
+    merged["email_addresses"] = _normalize_email_addresses([*merged.get("email_addresses", []), *normalized_source.get("email_addresses", [])])
     merged["emails"] = _unique_strings([*merged.get("emails", []), *normalized_source.get("emails", [])])
     merged["phones"] = _unique_strings([*merged.get("phones", []), *normalized_source.get("phones", [])])
     return merged
@@ -1199,30 +1487,115 @@ def _merge_identity(target: dict[str, Any], source: dict[str, Any]) -> dict[str,
 
 def _merge_item_dict(target: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
     merged = dict(target)
-    for field in ("title", "organization", "institution", "degree", "field_of_study", "name", "issuer", "location", "start_date", "end_date", "credential_id"):
+    for field in (
+        "title", "organization", "company_name", "institution", "institute_name", "university_name",
+        "degree", "degree_type", "diploma", "field_of_study", "specialization", "name", "issuer",
+        "given_by", "link", "location", "attendance_mode", "start_date", "end_date", "date",
+        "valid_from", "valid_until", "expected_end_date", "notice_period", "credential_id",
+        "project_owner", "project_site", "details",
+    ):
         if not merged.get(field) and source.get(field):
+            merged[field] = source[field]
+    if source.get("location") and (
+        not merged.get("location") or len(str(source["location"])) > len(str(merged.get("location") or ""))
+    ):
+        merged["location"] = source["location"]
+    for field in ("is_current", "is_self_owned"):
+        if merged.get(field) is None and source.get(field) is not None:
             merged[field] = source[field]
     if source.get("summary") and (not merged.get("summary") or len(source["summary"]) > len(merged["summary"])):
         merged["summary"] = source["summary"]
+    if source.get("description") and (not merged.get("description") or len(source["description"]) > len(merged["description"])):
+        merged["description"] = source["description"]
     merged["technologies"] = _unique_strings([*merged.get("technologies", []), *source.get("technologies", [])])
+    merged["skills"] = _unique_strings([*merged.get("skills", []), *source.get("skills", [])])
+    merged["roles"] = _unique_strings([*merged.get("roles", []), *source.get("roles", [])])
     merged["highlights"] = _unique_strings([*merged.get("highlights", []), *source.get("highlights", [])])
+    merged["project_owners"] = _unique_strings([*merged.get("project_owners", []), *source.get("project_owners", [])])
+    merged["awards_achievements"] = _normalize_named_records([*merged.get("awards_achievements", []), *source.get("awards_achievements", [])], default_type="award_achievement")
+    merged["certificates"] = _normalize_named_records([*merged.get("certificates", []), *source.get("certificates", [])], default_type="certificate")
+    merged["certifications"] = _normalize_named_records([*merged.get("certifications", []), *source.get("certifications", [])], default_type="certification")
+    merged["images"] = _normalize_photos([*merged.get("images", []), *source.get("images", [])])
     merged["links"] = _unique_strings([*merged.get("links", []), *source.get("links", [])])
     merged["source_document_ids"] = _unique_strings([*merged.get("source_document_ids", []), *source.get("source_document_ids", [])])
     return merged
+
+
+_MONTH_LOOKUP = {
+    "jan": "01",
+    "january": "01",
+    "feb": "02",
+    "february": "02",
+    "mar": "03",
+    "march": "03",
+    "apr": "04",
+    "april": "04",
+    "may": "05",
+    "jun": "06",
+    "june": "06",
+    "jul": "07",
+    "july": "07",
+    "aug": "08",
+    "august": "08",
+    "sep": "09",
+    "sept": "09",
+    "september": "09",
+    "oct": "10",
+    "october": "10",
+    "nov": "11",
+    "november": "11",
+    "dec": "12",
+    "december": "12",
+}
+
+
+def _normalized_work_text(value: Any) -> str:
+    cleaned = (_normalize_text_field(value) or "").lower()
+    cleaned = cleaned.replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
+
+
+def _normalized_work_date(value: Any) -> str:
+    cleaned = (_normalize_text_field(value) or "").lower()
+    if not cleaned:
+        return ""
+    year_match = re.search(r"(?:19|20)\d{2}", cleaned)
+    if not year_match:
+        return cleaned
+    month_match = re.search(r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b", cleaned)
+    if month_match:
+        return f"{year_match.group(0)}-{_MONTH_LOOKUP[month_match.group(1)[:3]]}"
+    return year_match.group(0)
+
+
+def _work_item_key(item: dict[str, Any]) -> str:
+    key_parts = [
+        _normalized_work_text(item.get("title")),
+        _normalized_work_text(item.get("organization") or item.get("company_name")),
+        _normalized_work_date(item.get("start_date")),
+        _normalized_work_date(item.get("end_date")),
+    ]
+    return "|".join(part for part in key_parts if part)
 
 
 def _merge_item_collection(items: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     merged_by_key: dict[str, dict[str, Any]] = {}
     for item in items:
         if kind == "education":
-            key_parts = [item.get("institution"), item.get("degree"), item.get("field_of_study")]
+            key_parts = [
+                item.get("institution") or item.get("institute_name") or item.get("university_name"),
+                item.get("degree") or item.get("diploma"),
+                item.get("field_of_study") or item.get("specialization"),
+            ]
         elif kind == "work_experience":
-            key_parts = [item.get("title"), item.get("organization"), item.get("start_date"), item.get("end_date")]
+            key_parts = []
+            key = _work_item_key(item)
         elif kind == "projects":
-            key_parts = [item.get("name"), item.get("summary")]
+            key_parts = [item.get("name"), item.get("summary") or item.get("description")]
         else:
             key_parts = [item.get("name"), item.get("issuer"), item.get("credential_id")]
-        key = "|".join((part or "").lower() for part in key_parts if part)
+        if kind != "work_experience":
+            key = "|".join((part or "").lower() for part in key_parts if part)
         if not key:
             key = json.dumps(item, sort_keys=True).lower()
         existing = merged_by_key.get(key)
@@ -1243,7 +1616,11 @@ def rebuild_profile_overview(session: Session, profile: Profile, settings: Setti
     collected_education: list[dict[str, Any]] = []
     collected_work: list[dict[str, Any]] = []
     collected_projects: list[dict[str, Any]] = []
+    collected_awards: list[dict[str, Any]] = []
+    collected_certificates: list[dict[str, Any]] = []
     collected_certifications: list[dict[str, Any]] = []
+    collected_courses: list[dict[str, Any]] = []
+    collected_compensation: list[dict[str, Any]] = []
     focus_scores: dict[str, float] = defaultdict(float)
     mode_summaries: dict[str, list[tuple[str, float]]] = defaultdict(list)
 
@@ -1272,11 +1649,18 @@ def rebuild_profile_overview(session: Session, profile: Profile, settings: Setti
             mode_summaries["master"].append((normalized["identity"]["summary"], source_quality))
 
         auto["skills"] = _unique_strings([*auto["skills"], *normalized["skills"]])
+        auto["skill_details"] = _normalize_skill_details([*auto["skill_details"], *normalized["skill_details"]])
         auto["public_profiles"] = _unique_links([*auto["public_profiles"], *normalized["public_profiles"]])
+        auto["addresses"] = _normalize_addresses([*auto["addresses"], *normalized["addresses"]])
+        auto["photos"] = _normalize_photos([*auto["photos"], *normalized["photos"]])
         collected_education.extend(normalized["education"])
         collected_work.extend(normalized["work_experience"])
         collected_projects.extend(normalized["projects"])
+        collected_awards.extend(normalized["awards_achievements"])
+        collected_certificates.extend(normalized["certificates"])
         collected_certifications.extend(normalized["certifications"])
+        collected_courses.extend(normalized["courses"])
+        collected_compensation.extend(normalized["compensation"])
         auto["source_documents"].append(
             {
                 "document_id": document.id,
@@ -1287,7 +1671,11 @@ def rebuild_profile_overview(session: Session, profile: Profile, settings: Setti
                 "source_quality": source_quality,
                 "signals": [
                     key
-                    for key in ("identity", "skills", "education", "work_experience", "projects", "certifications")
+                    for key in (
+                        "identity", "skills", "skill_details", "public_profiles", "addresses", "photos",
+                        "education", "work_experience", "projects", "awards_achievements",
+                        "certificates", "certifications", "courses", "compensation",
+                    )
                     if (normalized["identity"] if key == "identity" else normalized.get(key))
                     and (
                         key != "identity"
@@ -1301,7 +1689,11 @@ def rebuild_profile_overview(session: Session, profile: Profile, settings: Setti
     auto["education"] = _merge_item_collection(collected_education, "education")
     auto["work_experience"] = _merge_item_collection(collected_work, "work_experience")
     auto["projects"] = _merge_item_collection(collected_projects, "projects")
+    auto["awards_achievements"] = _normalize_named_records(collected_awards, default_type="award_achievement")
+    auto["certificates"] = _normalize_named_records(collected_certificates, default_type="certificate")
     auto["certifications"] = _merge_item_collection(collected_certifications, "certifications")
+    auto["courses"] = _normalize_named_records(collected_courses, default_type="course")
+    auto["compensation"] = _normalize_compensation(collected_compensation)
     auto["profile_focus"] = max(focus_scores.items(), key=lambda item: item[1])[0] if focus_scores else None
     auto["mode_summaries"] = {
         mode: _pick_identity_text(None, _pick_scored_text(candidates), field="summary")

@@ -2,12 +2,12 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from openai import OpenAI
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.models import Claim, Chunk, Document
+from app.services.openai_compat import client_available, create_settings_client
 from app.services.claim_utils import (
     ACTION_VERBS,
     claims_are_duplicates,
@@ -104,10 +104,10 @@ def heuristic_claim_extraction(retrieved_chunks: list[RetrievedChunk], max_claim
 
 
 def llm_claim_extraction(retrieved_chunks: list[RetrievedChunk], settings: Settings, max_claims: int) -> list[dict]:
-    if not settings.enable_llm_extractor or not settings.openai_api_key:
+    if not settings.enable_llm_extractor or not client_available(settings):
         return []
 
-    client = OpenAI(api_key=settings.openai_api_key)
+    client = create_settings_client(settings)
     chunk_payload = [
         {"chunk_id": item.chunk.id, "chunk_index": item.chunk.chunk_index, "text": item.chunk.text}
         for item in retrieved_chunks
@@ -187,7 +187,7 @@ def extract_claims_for_document(
     extractor_mode = "heuristic"
     extracted: list[dict] = []
 
-    if settings.enable_llm_extractor and settings.openai_api_key:
+    if settings.enable_llm_extractor and client_available(settings):
         try:
             extracted = llm_claim_extraction(retrieved_chunks, settings, limit)
             if extracted:

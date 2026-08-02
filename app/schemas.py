@@ -631,3 +631,24 @@ class BenchmarkRunRead(BaseModel):
     saved_report_path: str | None = None
     field_metrics: list[BenchmarkFieldMetricRead] = Field(default_factory=list)
     cases: list[BenchmarkCaseResultRead] = Field(default_factory=list)
+
+
+class JobApplicationStartRequest(BaseModel):
+    job_url: str = Field(min_length=1, max_length=2048)
+    profile_id: str | None = None
+    document_id: str | None = None
+
+
+class JobApplicationRead(BaseModel):
+    id: str
+    profile_id: str
+    document_id: str | None
+    job_url: str
+    status: str
+    current_step: str | None
+    step_log: list[dict]
+    error_message: str | None
+    created_at: dt.datetime
+    updated_at: dt.datetime
+
+    model_config = {"from_attributes": True}

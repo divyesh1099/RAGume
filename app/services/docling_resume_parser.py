@@ -5,12 +5,16 @@ from pathlib import Path
 from typing import Any
 
 from app.config import Settings
+from app.services.openai_compat import client_available
 from app.models import Document
 from app.services.pdf_layout import extract_pdf_layout
 from app.services.resume_parser import (
     DATE_RANGE_PATTERN,
+    EMAIL_PATTERN,
     INSTITUTION_PATTERN,
+    PHONE_PATTERN,
     ROLE_WORD_PATTERN,
+    URL_PATTERN,
     _build_validation,
     _canonical_section_heading,
     _clean_multiline_text,
@@ -18,6 +22,7 @@ from app.services.resume_parser import (
     _coerce_schema,
     _collect_skills,
     _gpt_format_resume_json,
+    _gpt_refinement_is_safe,
     _identity_from_header,
     _parse_certifications,
     _parse_education,
@@ -176,16 +181,37 @@ def _group_work_blocks(raw_lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     current_lines: list[str] = []
 
-    for raw_line in raw_lines:
+    for index, raw_line in enumerate(raw_lines):
         original = raw_line["text"]
         cleaned = _strip_bullet(original)
         if not cleaned:
             continue
-        starts_entry = bool(
-            DATE_RANGE_PATTERN.search(cleaned)
-            and ROLE_WORD_PATTERN.search(cleaned)
-            and not original.lstrip().startswith(("-", "•", "·", "*"))
+        next_cleaned = ""
+        for next_line in raw_lines[index + 1 : index + 3]:
+            next_cleaned = _strip_bullet(next_line["text"])
+            if next_cleaned:
+                break
+        org_prefix_waiting_for_role = bool(
+            len(current_lines) == 1
+            and not ROLE_WORD_PATTERN.search(current_lines[0])
+            and not DATE_RANGE_PATTERN.search(current_lines[0])
         )
+        role_starts_entry = bool(
+            not original.lstrip().startswith(("-", "•", "·", "*"))
+            and (
+                (raw_line.get("label") == "section_header" and ROLE_WORD_PATTERN.search(cleaned))
+                or (DATE_RANGE_PATTERN.search(cleaned) and ROLE_WORD_PATTERN.search(cleaned))
+            )
+        )
+        company_starts_entry = bool(
+            raw_line.get("label") == "section_header"
+            and not ROLE_WORD_PATTERN.search(cleaned)
+            and not DATE_RANGE_PATTERN.search(cleaned)
+            and next_cleaned
+            and ROLE_WORD_PATTERN.search(next_cleaned)
+            and not (EMAIL_PATTERN.search(next_cleaned) or PHONE_PATTERN.search(next_cleaned) or URL_PATTERN.search(next_cleaned))
+        )
+        starts_entry = company_starts_entry or (role_starts_entry and not org_prefix_waiting_for_role)
         if starts_entry and current_lines:
             blocks.append(_make_block(current_lines, is_bold=True))
             current_lines = [cleaned]
@@ -340,7 +366,7 @@ def parse_resume_document_with_docling(
     draft = _coerce_schema(draft, working_document.id)
 
     mode = "docling_ner_local"
-    if settings.enable_resume_gpt_formatter and settings.openai_api_key:
+    if settings.enable_resume_gpt_formatter and client_available(settings):
         section_text_map = {
             key: "\n\n".join(block["text"] for block in blocks)
             for key, blocks in section_blocks.items()
@@ -348,8 +374,19 @@ def parse_resume_document_with_docling(
         }
         try:
             refined = _gpt_format_resume_json(draft, section_text_map, settings, working_document)
-            draft = _coerce_schema(refined, working_document.id)
-            mode = "docling_ner_gpt"
+            refined = _coerce_schema(refined, working_document.id)
+            safe, reason = _gpt_refinement_is_safe(
+                draft=draft,
+                refined=refined,
+                section_blocks=section_blocks,
+                local_mode=mode,
+                gpt_mode="docling_ner_gpt",
+            )
+            if safe:
+                draft = refined
+                mode = "docling_ner_gpt"
+            else:
+                warnings.append(f"GPT resume formatter output was rejected; local formatter was used instead. {reason}")
         except Exception as exc:
             warnings.append(f"GPT resume formatter failed with {exc.__class__.__name__}; local formatter was used instead.")
 

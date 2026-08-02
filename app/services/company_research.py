@@ -1,8 +1,10 @@
-"""Company and job research via OpenAI web search."""
+"""Company and job research via an OpenAI-compatible chat API."""
 from __future__ import annotations
 
 import json
 import re
+
+from app.services.openai_compat import create_client
 
 _EXTRACT_SYSTEM = """You extract company name and job title from job descriptions.
 Return ONLY valid JSON, no markdown, no explanation."""
@@ -78,13 +80,12 @@ def _parse_json_from_text(text: str) -> dict:
 
 def extract_company_from_jd(
     jd_text: str,
-    api_key: str,
+    api_key: str | None,
+    base_url: str | None = None,
     model: str = "gpt-4.1-mini",
 ) -> dict:
-    """Extract company name and job title from a job description using GPT."""
-    from openai import OpenAI
-
-    client = OpenAI(api_key=api_key)
+    """Extract company name and job title from a job description using the configured chat model."""
+    client = create_client(api_key=api_key, base_url=base_url)
     try:
         response = client.chat.completions.create(
             model=model,
@@ -110,17 +111,16 @@ def research_company_and_job(
     job_title: str,
     jd_text: str,
     profile_summary: str,
-    api_key: str,
+    api_key: str | None,
+    base_url: str | None = None,
     fallback_model: str = "gpt-4.1-mini",
 ) -> dict:
     """
-    Search the web for company and job info, synthesize into structured data.
-    Tries gpt-4o-mini-search-preview (has live web search) first;
-    falls back to the configured model if unavailable.
+    Attempt company/job research and synthesize it into structured data.
+    Tries a live-search-capable model first and falls back to the configured
+    model when that capability is unavailable.
     """
-    from openai import OpenAI
-
-    client = OpenAI(api_key=api_key)
+    client = create_client(api_key=api_key, base_url=base_url)
     prompt = _RESEARCH_PROMPT.format(
         company_name=company_name,
         job_title=job_title,
@@ -154,7 +154,7 @@ def research_company_and_job(
             continue
 
     return {
-        "error": "Research unavailable — check OpenAI API key and quota.",
+        "error": "Research unavailable — check the configured model endpoint and availability.",
         "company": {},
         "job": {},
         "salary": {},

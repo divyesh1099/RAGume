@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     enable_resume_ner: bool = True
     enable_resume_gpt_formatter: bool = False
     openai_api_key: str | None = None
+    openai_base_url: str | None = None  # Supports local OpenAI-compatible backends like Ollama.
     openai_model: str = "gpt-4.1-mini"
     openai_embedding_model: str = "text-embedding-3-small"
     correction_embedding_provider: str = "openai"
@@ -94,6 +95,21 @@ class Settings(BaseSettings):
     enable_sentence_chunking: bool = False
     sentence_window_size: int = Field(default=3, ge=1, le=10)
     sentence_window_stride: int = Field(default=2, ge=1, le=10)
+    # Job Applier: Playwright-driven browser agent that fills job application forms
+    # from profile data, pausing for human login/CAPTCHA and final submit confirmation.
+    enable_job_applier: bool = False
+    job_applier_headless: bool = False
+    job_applier_model: str | None = None
+    # Vision-capable model (e.g. a Qwen-VL variant). When set, a screenshot of the current
+    # viewport is sent alongside the DOM element list on every step, and this model - not
+    # job_applier_model - is used, since it needs to be able to interpret the image.
+    job_applier_vision_model: str | None = None
+    job_applier_max_steps: int = Field(default=40, ge=5, le=150)
+    job_applier_user_data_dir: str = "./data/job-applier-profile"
+    # Full request/response pairs (JSON Lines, one exchange per line) for every model call the
+    # agent makes - the console log is a truncated summary meant for live tailing; this file is
+    # the untruncated record for after-the-fact debugging of exactly what was asked and answered.
+    job_applier_llm_log_path: str = "./data/job-applier-llm-log.jsonl"
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -116,6 +132,14 @@ class Settings(BaseSettings):
     @field_validator("public_base_url", mode="before")
     @classmethod
     def normalize_public_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().rstrip("/")
+        return cleaned or None
+
+    @field_validator("openai_base_url", mode="before")
+    @classmethod
+    def normalize_openai_base_url(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = str(value).strip().rstrip("/")

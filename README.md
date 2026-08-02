@@ -30,9 +30,9 @@ The current focus is high-quality evidence ingestion, fast section-wise review, 
 
 - `FastAPI` for the API
 - `SQLite` for local MVP storage
-- Hybrid retrieval: lexical BM25 + structural ranking + optional OpenAI embeddings
-- Optional `OpenAI` GPT formatter for section-wise JSON cleanup after local parsing
-- Optional `OpenAI` claim extraction when `OPENAI_API_KEY` is available
+- Hybrid retrieval: lexical BM25 + structural ranking + optional OpenAI-compatible embeddings such as Ollama + Qwen
+- Optional LLM formatter for section-wise JSON cleanup after local parsing
+- Optional LLM claim extraction when a compatible model endpoint is available
 - Heuristic extraction fallback so the MVP works without an LLM
 - Optional GPT resume JSON formatter on top of the local parser
 - Lightweight entity graph built from approved claims instead of full GraphRAG over raw docs
@@ -104,17 +104,23 @@ ENABLE_EMBEDDING_RETRIEVAL=false
 ENABLE_RESUME_NER=true
 ENABLE_RESUME_GPT_FORMATTER=true
 OPENAI_API_KEY=
-OPENAI_MODEL=gpt-4.1-mini
-OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+OPENAI_MODEL=qwen3.5:latest
+OPENAI_EMBEDDING_MODEL=qwen3-embedding:0.6b
 RESUME_FORMATTER_MODEL=
 RESUME_NER_MODEL_ID=oksomu/resume-ner
 RESUME_NER_CACHE_DIR=./data/model-cache
 RESUME_NER_MAX_TOKENS=512
+ENABLE_JOB_APPLIER=false
+JOB_APPLIER_HEADLESS=false
+JOB_APPLIER_MODEL=
+JOB_APPLIER_MAX_STEPS=40
+JOB_APPLIER_USER_DATA_DIR=./data/job-applier-profile
 ```
 
 If resume cleanup is weaker than expected, first check `ENABLE_RESUME_GPT_FORMATTER=true` in `.env`.
 If the home screen shows `Heuristic mode`, the most common cause is `ENABLE_LLM_EXTRACTOR=false` in `.env`.
-If document cards show embeddings as disabled or failed, check `ENABLE_EMBEDDING_RETRIEVAL` and your `OPENAI_API_KEY`.
+If document cards show embeddings as disabled or failed, check `ENABLE_EMBEDDING_RETRIEVAL`, `OPENAI_BASE_URL`, and that your Ollama models are available locally.
 If you want parser-only resume extraction without API refinement, leave `ENABLE_RESUME_GPT_FORMATTER=false`.
 
 ## Production demo setup
@@ -221,6 +227,48 @@ And inspect the latest saved report:
 ```bash
 curl "http://127.0.0.1:8000/benchmark/latest"
 ```
+
+## Job Applier
+
+Give it a job posting URL and it opens a real, visible Chromium browser on your machine, navigates to the posting, and uses an LLM to fill in the application form from your profile data — pausing for you whenever it hits a login wall, CAPTCHA, or 2FA, and waiting for your explicit confirmation before clicking the final submit button. It never submits on its own.
+
+**Setup** (off by default):
+
+```bash
+pip install -e ".[job-applier]"
+playwright install chromium
+```
+
+Then in `.env`:
+
+```bash
+ENABLE_JOB_APPLIER=true
+```
+
+The form-filling agent reuses the app's existing `OPENAI_MODEL`/`OPENAI_BASE_URL` settings, so it runs on your local Qwen-via-Ollama setup by default — no paid API required. Open `http://127.0.0.1:8000/job-applier`, paste a job posting link, and watch the browser window it opens on this machine. It attaches the resume most recently uploaded to the active profile.
+
+**Optional: use a bigger or vision-capable model just for the agent.** Text-only element extraction can miss fields on heavily custom-styled forms (icon-only buttons, labels that aren't wired up programmatically). `JOB_APPLIER_MODEL` lets the agent use a different, larger model than the rest of the app without slowing everything else down; `JOB_APPLIER_VISION_MODEL` goes further and sends a screenshot of the current viewport alongside the DOM on every step, using a vision-capable model (e.g. `ollama pull qwen3-vl:8b`) to interpret it:
+
+```bash
+JOB_APPLIER_MODEL=qwen3.5:27b-q4_K_M
+JOB_APPLIER_VISION_MODEL=qwen3-vl:8b
+```
+
+When `JOB_APPLIER_VISION_MODEL` is set it takes priority over `JOB_APPLIER_MODEL` for the agent's decisions, since it has to be the one actually looking at the screenshot. Both are optional and unset by default — the agent works text-only otherwise.
+
+**Debugging what the agent actually saw and said.** The step log in the UI shows a summary, and the server console logs a truncated one-line-per-call summary too — but for the *exact* prompt sent and the *exact* raw response back, every model call is also appended, untruncated, to a local JSON Lines file at `JOB_APPLIER_LLM_LOG_PATH` (`./data/job-applier-llm-log.jsonl` by default). Each line is a full JSON record: `application_id`, `model`, the complete chat messages (any screenshot is replaced with a short placeholder, not dumped as raw base64), `raw_response`, the parsed action (or the parse error if it failed), and how long the call took. Tail it live or filter to one session:
+
+```bash
+tail -f data/job-applier-llm-log.jsonl
+jq 'select(.application_id == "…")' data/job-applier-llm-log.jsonl
+```
+
+Caveats worth knowing before you turn this on:
+
+- **Not headless by design.** The whole point is that you can see and take over the browser. It's meant for local, single-user use — session state lives in memory and does not survive a server restart.
+- **Bot detection and CAPTCHAs are real.** Hardened ATS platforms (Workday, LinkedIn) may still block automated form-filling even with human handoff.
+- **Check the site's terms of service.** LinkedIn in particular prohibits third-party application automation — that's on you as the account holder, this tool doesn't enforce or bypass it.
+- **Always review before confirming submit.** The agent pauses and shows you the filled log before the final click; read it.
 
 ### 0. Create or list profiles
 

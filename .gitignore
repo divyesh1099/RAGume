@@ -2,10 +2,19 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+*.egg-info/
 .env
 data/app.db
+data/app.db-*
+data/*.db-shm
+data/*.db-wal
+data/*.sqlite-shm
+data/*.sqlite-wal
 data/uploads/
 data/parser-cache/
+data/benchmark-reports/
+data/job-applier-llm-log.jsonl
+data/job-applier-profile/
 
 # Local model cache
 data/model-cache/

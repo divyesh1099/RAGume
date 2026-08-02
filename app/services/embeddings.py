@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.models import Chunk, ChunkEmbedding, CorrectionEmbedding
+from app.services.openai_compat import client_available, create_settings_client
 
 try:
     from sentence_transformers import SentenceTransformer
@@ -17,7 +18,7 @@ except Exception:  # pragma: no cover - optional runtime dependency
 
 
 def embedding_available(settings: Settings) -> bool:
-    return settings.enable_embedding_retrieval and bool(settings.openai_api_key)
+    return settings.enable_embedding_retrieval and bool(settings.openai_embedding_model) and client_available(settings)
 
 
 def local_embedding_available(settings: Settings) -> bool:
@@ -73,7 +74,7 @@ def embed_texts_for_retrieval(settings: Settings, texts: list[str]) -> list[list
 
 
 def _client(settings: Settings) -> OpenAI:
-    return OpenAI(api_key=settings.openai_api_key)
+    return create_settings_client(settings)
 
 
 def _coerce_float_vector(values) -> list[float]:
@@ -140,7 +141,7 @@ def correction_embedding_available(settings: Settings) -> bool:
     provider = correction_embedding_provider(settings)
     if provider == "local":
         return SentenceTransformer is not None
-    return bool(settings.openai_api_key)
+    return client_available(settings)
 
 
 @lru_cache(maxsize=4)

@@ -3,10 +3,11 @@ import shutil
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.models import Chunk, Document, Profile
+from app.models import Chunk, Document, JobApplication, Profile
 from app.services.chunking import chunk_document
 from app.services.embeddings import ensure_chunk_embeddings
 from app.services.parsing import (
@@ -135,6 +136,11 @@ def ingest_uploaded_document(
 
 def delete_document_evidence(session: Session, document: Document) -> str | None:
     storage_path = document.storage_path
+    session.execute(
+        update(JobApplication)
+        .where(JobApplication.document_id == document.id)
+        .values(document_id=None)
+    )
     session.delete(document)
     session.flush()
     return storage_path

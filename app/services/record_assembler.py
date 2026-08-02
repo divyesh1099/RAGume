@@ -260,6 +260,21 @@ def _split_embedded_title_org(value: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _location_from_date_part(value: str) -> str | None:
+    cleaned = _clean_text(value)
+    if not cleaned:
+        return None
+    without_date = DATE_RANGE_PATTERN.sub("", cleaned, count=1)
+    without_date = _clean_text(without_date).strip(" -|,()")
+    if not without_date:
+        return None
+    if _looks_like_title(without_date) or INSTITUTION_PATTERN.search(without_date):
+        return None
+    if len(without_date.split()) > 5:
+        return None
+    return without_date
+
+
 def _experience_hint_is_reliable(hint: dict[str, Any]) -> bool:
     title = _clean_text(hint.get("title"))
     organization = _clean_text(hint.get("organization"))
@@ -358,6 +373,7 @@ def _assemble_experience_header(block: dict[str, Any], header_lines: list[str], 
     if date_index is not None:
         before_parts = [part for part in parts[:date_index] if part]
         after_parts = [part for part in parts[date_index + 1 :] if part]
+        location = location or _location_from_date_part(parts[date_index])
         if before_parts and not any(_looks_like_title(part) for part in before_parts):
             organization = organization or before_parts[0]
         if after_parts:

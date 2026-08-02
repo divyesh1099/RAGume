@@ -104,6 +104,10 @@ class Profile(Base):
         back_populates="profile",
         cascade="all, delete-orphan",
     )
+    job_applications: Mapped[list["JobApplication"]] = relationship(
+        back_populates="profile",
+        cascade="all, delete-orphan",
+    )
 
 
 class Chunk(Base):
@@ -336,3 +340,20 @@ class ProfileGraphEdge(Base):
     weight: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     edge_metadata: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class JobApplication(Base):
+    __tablename__ = "job_applications"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    profile_id: Mapped[str] = mapped_column(ForeignKey("profiles.id"), nullable=False, index=True)
+    document_id: Mapped[str | None] = mapped_column(ForeignKey("documents.id"))
+    job_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="pending", nullable=False, index=True)
+    current_step: Mapped[str | None] = mapped_column(String(255))
+    step_log: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    profile: Mapped["Profile"] = relationship(back_populates="job_applications")

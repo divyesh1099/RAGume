@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db import get_session_async, init_db, init_engine, session_scope
-from app.models import Claim, Document, Profile, ProfileClaim, ProfileGraphEdge, ProfileGraphNode, User
+from app.models import Claim, Document, JobApplication, Profile, ProfileClaim, ProfileGraphEdge, ProfileGraphNode, User
 from app.schemas import (
     AuthSessionRead,
     BenchmarkDatasetRead,
@@ -35,6 +35,8 @@ from app.schemas import (
     DocumentRead,
     EvidenceAssessmentRead,
     EvidenceChunkRead,
+    JobApplicationRead,
+    JobApplicationStartRequest,
     JobDescriptionParseResponse,
     LoginRequest,
     ProfileClaimRead,
@@ -69,7 +71,16 @@ from app.services.claim_utils import assess_claim_evidence, extract_claim_entiti
 from app.services.documents import cleanup_document_storage, delete_document_evidence, ingest_uploaded_document
 from app.services.embeddings import embedding_available
 from app.services.company_research import extract_company_from_jd, research_company_and_job
+from app.services.job_applier import (
+    JobApplierUnavailableError,
+    cancel_application,
+    confirm_submit,
+    reconcile_stale_applications,
+    resume_after_human,
+    start_application,
+)
 from app.services.job_descriptions import parse_uploaded_job_description
+from app.services.openai_compat import client_available
 from app.services.parser_backends import (
     compare_resume_parser_backends,
     resolve_resume_parser_backend,
@@ -115,7 +126,7 @@ async def get_app_settings(request: Request) -> Settings:
 
 
 def llm_available(settings: Settings) -> bool:
-    return settings.enable_llm_extractor and bool(settings.openai_api_key)
+    return settings.enable_llm_extractor and bool(settings.openai_model) and client_available(settings)
 
 
 def configure_logging(settings: Settings) -> None:
@@ -404,10 +415,14 @@ def auto_process_document(
 
     auto_sections = [
         key
-        for key in ("identity", "skills", "education", "work_experience", "projects", "certifications")
+        for key in (
+            "identity", "skills", "skill_details", "public_profiles", "addresses", "photos",
+            "education", "work_experience", "projects", "awards_achievements",
+            "certificates", "certifications", "courses", "compensation",
+        )
         if (
             key == "identity"
-            and any(insights.get("identity", {}).get(field) for field in ("full_name", "headline", "summary", "emails", "phones"))
+            and any(insights.get("identity", {}).get(field) for field in ("full_name", "headline", "summary", "date_of_birth", "emails", "phones"))
         ) or (key != "identity" and insights.get(key))
     ]
     warnings = [*profile_warnings, *claim_warnings]
@@ -471,10 +486,14 @@ def refresh_document_profile(
 
     auto_sections = [
         key
-        for key in ("identity", "skills", "education", "work_experience", "projects", "certifications")
+        for key in (
+            "identity", "skills", "skill_details", "public_profiles", "addresses", "photos",
+            "education", "work_experience", "projects", "awards_achievements",
+            "certificates", "certifications", "courses", "compensation",
+        )
         if (
             key == "identity"
-            and any(insights.get("identity", {}).get(field) for field in ("full_name", "headline", "summary", "emails", "phones"))
+            and any(insights.get("identity", {}).get(field) for field in ("full_name", "headline", "summary", "date_of_birth", "emails", "phones"))
         ) or (key != "identity" and insights.get(key))
     ]
     return auto_sections, profile_warnings
@@ -512,7 +531,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     init_db()
     with session_scope() as session:
         sync_profile_graph(session)
+        reconciled = reconcile_stale_applications(session)
         session.commit()
+    if reconciled:
+        LOGGER.info("job_applier_reconciled_stale_applications count=%s", reconciled)
 
     app = FastAPI(
         title=resolved_settings.app_name,
@@ -594,6 +616,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/benchmarks", include_in_schema=False)
     async def benchmarks_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "benchmarks.html")
+
+    @app.get("/job-applier", include_in_schema=False)
+    async def job_applier_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "job-applier.html")
 
     @app.get("/login", include_in_schema=False)
     async def login_page() -> FileResponse:
@@ -721,11 +747,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         jd_text = (payload.get("jd_text") or "").strip()
         if not jd_text:
             raise HTTPException(status_code=400, detail="jd_text is required.")
-        if not app_settings.openai_api_key:
-            raise HTTPException(status_code=503, detail="OpenAI API key not configured.")
+        if not client_available(app_settings):
+            raise HTTPException(status_code=503, detail="LLM client not configured.")
         return extract_company_from_jd(
             jd_text=jd_text,
             api_key=app_settings.openai_api_key,
+            base_url=app_settings.openai_base_url,
             model=app_settings.openai_model,
         )
 
@@ -743,8 +770,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         if not company_name:
             raise HTTPException(status_code=400, detail="company_name is required.")
-        if not app_settings.openai_api_key:
-            raise HTTPException(status_code=503, detail="OpenAI API key not configured.")
+        if not client_available(app_settings):
+            raise HTTPException(status_code=503, detail="LLM client not configured.")
 
         # Build a short profile summary for salary context
         profile_summary = ""
@@ -768,6 +795,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             jd_text=jd_text,
             profile_summary=profile_summary,
             api_key=app_settings.openai_api_key,
+            base_url=app_settings.openai_base_url,
             fallback_model=app_settings.openai_model,
         )
 
@@ -895,7 +923,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ) or 0
         overview = profile_overview_payload(profile, current_user)
         parser_backend = resolve_resume_parser_backend(resolved_settings)
-        if resolved_settings.enable_resume_gpt_formatter and resolved_settings.openai_api_key:
+        if resolved_settings.enable_resume_gpt_formatter and client_available(resolved_settings):
             extractor_mode = "docling_ner_gpt" if parser_backend == "docling_structured" else "openresume_ner_gpt"
         elif resolved_settings.enable_resume_ner:
             extractor_mode = "docling_ner_local" if parser_backend == "docling_structured" else "openresume_ner_local"
@@ -1312,5 +1340,115 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for item in hits
             ],
         )
+
+    def _job_applier_enabled_or_404(app_settings: Settings) -> None:
+        if not app_settings.enable_job_applier:
+            raise HTTPException(status_code=404, detail="Job Applier is disabled on this server.")
+
+    def _get_owned_application(session: Session, current_user: User, application_id: str) -> JobApplication:
+        application = session.get(JobApplication, application_id)
+        if application is None:
+            raise HTTPException(status_code=404, detail="Job application not found.")
+        profile = session.get(Profile, application.profile_id)
+        if profile is None or profile.user_id != current_user.id:
+            raise HTTPException(status_code=404, detail="Job application not found.")
+        return application
+
+    @app.post("/job-applications/start", response_model=JobApplicationRead)
+    async def start_job_application(
+        payload: JobApplicationStartRequest,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> JobApplicationRead:
+        _job_applier_enabled_or_404(app_settings)
+        profile = resolve_profile(session, current_user, payload.profile_id)
+        try:
+            application = start_application(
+                session,
+                app_settings,
+                profile,
+                payload.job_url,
+                document_id=payload.document_id,
+            )
+        except JobApplierUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JobApplicationRead.model_validate(application)
+
+    @app.get("/job-applications", response_model=list[JobApplicationRead])
+    async def list_job_applications(
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> list[JobApplicationRead]:
+        _job_applier_enabled_or_404(app_settings)
+        applications = list(
+            session.scalars(
+                select(JobApplication)
+                .join(Profile, JobApplication.profile_id == Profile.id)
+                .where(Profile.user_id == current_user.id)
+                .order_by(JobApplication.created_at.desc())
+            ).all()
+        )
+        return [JobApplicationRead.model_validate(item) for item in applications]
+
+    @app.get("/job-applications/{application_id}/status", response_model=JobApplicationRead)
+    async def get_job_application_status(
+        application_id: str,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> JobApplicationRead:
+        _job_applier_enabled_or_404(app_settings)
+        application = _get_owned_application(session, current_user, application_id)
+        return JobApplicationRead.model_validate(application)
+
+    @app.post("/job-applications/{application_id}/resume", response_model=JobApplicationRead)
+    async def resume_job_application(
+        application_id: str,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> JobApplicationRead:
+        _job_applier_enabled_or_404(app_settings)
+        application = _get_owned_application(session, current_user, application_id)
+        if application.status != "awaiting_human":
+            raise HTTPException(status_code=409, detail="This application isn't waiting on a human right now.")
+        try:
+            resume_after_human(application_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JobApplicationRead.model_validate(application)
+
+    @app.post("/job-applications/{application_id}/confirm-submit", response_model=JobApplicationRead)
+    async def confirm_job_application_submit(
+        application_id: str,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> JobApplicationRead:
+        _job_applier_enabled_or_404(app_settings)
+        application = _get_owned_application(session, current_user, application_id)
+        if application.status != "awaiting_submit_confirmation":
+            raise HTTPException(status_code=409, detail="This application isn't awaiting a submit confirmation.")
+        try:
+            confirm_submit(application_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JobApplicationRead.model_validate(application)
+
+    @app.post("/job-applications/{application_id}/cancel", response_model=JobApplicationRead)
+    async def cancel_job_application(
+        application_id: str,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> JobApplicationRead:
+        _job_applier_enabled_or_404(app_settings)
+        application = _get_owned_application(session, current_user, application_id)
+        cancel_application(session, application)
+        return JobApplicationRead.model_validate(application)
 
     return app

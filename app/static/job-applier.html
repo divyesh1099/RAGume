@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>RAGume · Job Applier</title>
+    <meta name="description" content="Point the browser agent at a job posting and let it apply using your profile.">
+    <link rel="stylesheet" href="/assets/styles.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+  </head>
+  <body data-page="job-applier">
+    <div class="app-shell">
+      <nav class="sidebar" aria-label="Main navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark">RG</span>
+          <span class="brand-name">RAGume</span>
+        </a>
+
+        <div class="sidenav">
+          <a class="sidenav-link" href="/">Evidence</a>
+          <a class="sidenav-link" href="/resume">Resume &amp; CV</a>
+          <a class="sidenav-link" href="/job">Job Match</a>
+          <a class="sidenav-link is-active" href="/job-applier">Job Applier</a>
+          <span class="sidenav-sep"></span>
+          <a class="sidenav-link sidenav-dev" href="/benchmarks">Benchmarks</a>
+        </div>
+
+        <div class="sidebar-foot">
+          <div class="sidebar-profile-chip">
+            <div class="sidebar-profile-name" id="current-profile-name">Loading</div>
+            <div class="sidebar-profile-sub" id="current-profile-meta">—</div>
+          </div>
+          <div class="sidebar-actions">
+            <button class="sidebar-btn" type="button" id="switch-profile-button">Switch</button>
+            <button class="sidebar-btn sidebar-signout" type="button" id="logout-button">Sign Out</button>
+          </div>
+          <span class="sidebar-user-pill" id="auth-user-pill">Account</span>
+        </div>
+      </nav>
+
+      <main class="main-content">
+        <div class="page-header">
+          <h1>Job Applier</h1>
+          <p>Paste a job posting link. A visible browser opens on this machine and fills the application from your profile — it pauses for you on login/CAPTCHA and before the final submit.</p>
+          <div class="page-context">
+            <span class="page-context-meta" id="job-applier-engine-summary">Checking availability…</span>
+          </div>
+        </div>
+
+        <article class="surface">
+          <div class="surface-header">
+            <div>
+              <span class="eyebrow">New application</span>
+              <h2>Start</h2>
+            </div>
+          </div>
+          <div class="form-stack">
+            <div>
+              <label class="field-label" for="job-applier-url-input">Job posting URL</label>
+              <input id="job-applier-url-input" type="url" placeholder="https://boards.greenhouse.io/…">
+            </div>
+            <button class="primary-button" type="button" id="job-applier-start-button">Open browser &amp; start</button>
+          </div>
+          <p class="subtle">Uses the resume file most recently uploaded to this profile. Off by default — ask an admin to enable <code>ENABLE_JOB_APPLIER</code> if this is disabled.</p>
+        </article>
+
+        <article class="surface" id="job-applier-status-card" hidden>
+          <div class="surface-header">
+            <div>
+              <span class="eyebrow" id="job-applier-status-badge">—</span>
+              <h2 id="job-applier-current-step">Waiting…</h2>
+            </div>
+          </div>
+          <div class="form-stack" id="job-applier-action-row"></div>
+          <div class="stack-list" id="job-applier-log"></div>
+        </article>
+
+        <article class="surface">
+          <div class="surface-header">
+            <div>
+              <span class="eyebrow">History</span>
+              <h2>Past applications</h2>
+            </div>
+          </div>
+          <div class="stack-list" id="job-applier-history">
+            <div class="empty-state">No applications started yet.</div>
+          </div>
+        </article>
+      </main>
+    </div>
+
+    <div class="toast-region" id="toast-region" aria-live="polite"></div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

@@ -24,6 +24,9 @@ const state = {
   lastWarnings: [],
   jdText: window.localStorage.getItem("resume_workspace_jd") || "",
   jdExtractedJobTitle: null,
+  jobApplierApplication: null,
+  jobApplierPollTimer: null,
+  jobApplierHistory: [],
 };
 
 const presetFocusAreas = ["python", "rag", "ocr", "document ai", "backend", "llm", "ml", "automation"];
@@ -688,7 +691,7 @@ function renderSummary() {
       ? `Auto parser selection is on. The current source would use ${parserLabel}.`
       : `${parserLabel} is selected for uploads and re-runs.`;
     const extractorText = extractorMode.endsWith("_gpt")
-      ? `${parserLead} Resume NER and GPT refinement are enabled.`
+      ? `${parserLead} Resume NER and LLM refinement are enabled.`
       : extractorMode.includes("_ner")
         ? `${parserLead} Resume NER is enabled.`
         : state.summary.llm_available
@@ -3109,6 +3112,217 @@ async function initBenchmarksPage() {
   await refreshBenchmarksPage();
 }
 
+// ── Job Applier Page ─────────────────────────────────────────
+
+const jobApplierTerminalStatuses = new Set(["submitted", "failed", "cancelled"]);
+const jobApplierStatusLabels = {
+  pending: "Starting…",
+  running: "Running",
+  awaiting_human: "Needs you",
+  awaiting_submit_confirmation: "Ready to submit",
+  submitted: "Submitted",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+function stopJobApplierPolling() {
+  if (state.jobApplierPollTimer) {
+    window.clearInterval(state.jobApplierPollTimer);
+    state.jobApplierPollTimer = null;
+  }
+}
+
+function renderJobApplierLog(application) {
+  const logEl = document.getElementById("job-applier-log");
+  if (!logEl) return;
+  const entries = application.step_log || [];
+  if (!entries.length) {
+    logEl.innerHTML = '<div class="empty-state">No steps logged yet.</div>';
+    return;
+  }
+  logEl.innerHTML = entries
+    .slice()
+    .reverse()
+    .map((entry) => {
+      const ts = entry.ts ? formatDate(entry.ts) : "";
+      return `<div class="stack-item"><strong>${escapeHtml(entry.action || "")}</strong><span> ${escapeHtml(entry.detail || "")}</span><small>${escapeHtml(ts)}</small></div>`;
+    })
+    .join("");
+}
+
+function renderJobApplierStatus(application) {
+  const card = document.getElementById("job-applier-status-card");
+  const badge = document.getElementById("job-applier-status-badge");
+  const stepEl = document.getElementById("job-applier-current-step");
+  const actionRow = document.getElementById("job-applier-action-row");
+  if (!card || !badge || !stepEl || !actionRow) return;
+
+  card.hidden = false;
+  badge.textContent = jobApplierStatusLabels[application.status] || application.status;
+  stepEl.textContent = application.error_message || application.current_step || "Waiting…";
+  renderJobApplierLog(application);
+
+  actionRow.innerHTML = "";
+  if (application.status === "awaiting_human") {
+    const btn = document.createElement("button");
+    btn.className = "primary-button";
+    btn.type = "button";
+    btn.textContent = "I've logged in — Resume";
+    btn.addEventListener("click", () => resumeJobApplication(application.id));
+    actionRow.appendChild(btn);
+  }
+  if (application.status === "awaiting_submit_confirmation") {
+    const btn = document.createElement("button");
+    btn.className = "primary-button";
+    btn.type = "button";
+    btn.textContent = "Review log above — Confirm submit";
+    btn.addEventListener("click", () => confirmJobApplicationSubmit(application.id));
+    actionRow.appendChild(btn);
+  }
+  if (!jobApplierTerminalStatuses.has(application.status)) {
+    const cancelBtn = document.createElement("button");
+    cancelBtn.className = "sidebar-btn sidebar-signout";
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", () => cancelJobApplication(application.id));
+    actionRow.appendChild(cancelBtn);
+  }
+
+  if (jobApplierTerminalStatuses.has(application.status)) {
+    stopJobApplierPolling();
+    loadJobApplierHistory();
+  }
+}
+
+async function pollJobApplierStatus(applicationId) {
+  try {
+    const application = await apiFetch(`/job-applications/${applicationId}/status`);
+    state.jobApplierApplication = application;
+    renderJobApplierStatus(application);
+  } catch (error) {
+    stopJobApplierPolling();
+    showToast(error.message || "Lost track of the job application.", "error");
+  }
+}
+
+function startJobApplierPolling(applicationId) {
+  stopJobApplierPolling();
+  pollJobApplierStatus(applicationId);
+  state.jobApplierPollTimer = window.setInterval(() => pollJobApplierStatus(applicationId), 2500);
+}
+
+async function startJobApplication() {
+  const input = document.getElementById("job-applier-url-input");
+  const button = document.getElementById("job-applier-start-button");
+  const jobUrl = (input?.value || "").trim();
+  if (!jobUrl) {
+    showToast("Paste a job posting URL first.", "error");
+    return;
+  }
+  try {
+    setLoading(button, true, "Opening browser…");
+    const application = await apiFetch("/job-applications/start", {
+      method: "POST",
+      body: JSON.stringify({ job_url: jobUrl, profile_id: state.selectedProfileId }),
+    });
+    state.jobApplierApplication = application;
+    renderJobApplierStatus(application);
+    startJobApplierPolling(application.id);
+    showToast("Browser session started. Watch for the window on this machine.");
+  } catch (error) {
+    showToast(error.message || "Could not start the job application.", "error");
+  } finally {
+    setLoading(button, false);
+  }
+}
+
+async function resumeJobApplication(applicationId) {
+  try {
+    await apiFetch(`/job-applications/${applicationId}/resume`, { method: "POST" });
+    pollJobApplierStatus(applicationId);
+  } catch (error) {
+    showToast(error.message || "Could not resume the application.", "error");
+  }
+}
+
+async function confirmJobApplicationSubmit(applicationId) {
+  try {
+    await apiFetch(`/job-applications/${applicationId}/confirm-submit`, { method: "POST" });
+    pollJobApplierStatus(applicationId);
+  } catch (error) {
+    showToast(error.message || "Could not confirm submission.", "error");
+  }
+}
+
+async function cancelJobApplication(applicationId) {
+  try {
+    await apiFetch(`/job-applications/${applicationId}/cancel`, { method: "POST" });
+    pollJobApplierStatus(applicationId);
+  } catch (error) {
+    showToast(error.message || "Could not cancel the application.", "error");
+  }
+}
+
+function renderJobApplierHistory() {
+  const listEl = document.getElementById("job-applier-history");
+  if (!listEl) return;
+  const items = state.jobApplierHistory || [];
+  if (!items.length) {
+    listEl.innerHTML = '<div class="empty-state">No applications started yet.</div>';
+    return;
+  }
+  listEl.innerHTML = items
+    .map((item) => {
+      const isActive = !jobApplierTerminalStatuses.has(item.status);
+      const actions = isActive
+        ? `<button class="sidebar-btn" type="button" data-track-application="${escapeHtml(item.id)}">Track</button>
+           <button class="sidebar-btn sidebar-signout" type="button" data-cancel-application="${escapeHtml(item.id)}">Cancel</button>`
+        : "";
+      return `<div class="stack-item"><strong>${escapeHtml(jobApplierStatusLabels[item.status] || item.status)}</strong><span> ${escapeHtml(item.job_url)}</span><small>${escapeHtml(formatDate(item.updated_at))}</small><span class="stack-item-actions">${actions}</span></div>`;
+    })
+    .join("");
+
+  for (const btn of listEl.querySelectorAll("[data-track-application]")) {
+    btn.addEventListener("click", () => {
+      const applicationId = btn.getAttribute("data-track-application");
+      startJobApplierPolling(applicationId);
+    });
+  }
+  for (const btn of listEl.querySelectorAll("[data-cancel-application]")) {
+    btn.addEventListener("click", () => cancelJobApplication(btn.getAttribute("data-cancel-application")));
+  }
+}
+
+async function loadJobApplierHistory() {
+  try {
+    state.jobApplierHistory = await apiFetch("/job-applications");
+    renderJobApplierHistory();
+  } catch {
+    // silent — history is a nice-to-have
+  }
+}
+
+function bindJobApplierPage() {
+  document.getElementById("job-applier-start-button")?.addEventListener("click", startJobApplication);
+  const summaryEl = document.getElementById("job-applier-engine-summary");
+  if (summaryEl) {
+    summaryEl.textContent = "The browser opens visibly on this machine — watch for it after you click Start.";
+  }
+}
+
+async function refreshJobApplierPage() {
+  await loadJobApplierHistory();
+}
+
+async function initJobApplierPage() {
+  const authenticated = await ensureAuthenticated();
+  if (!authenticated || !ensureSelectedProfileOrRedirect()) {
+    return;
+  }
+  bindJobApplierPage();
+  await refreshJobApplierPage();
+}
+
 // ── Resume Page ──────────────────────────────────────────────
 
 async function loadResumeContent() {
@@ -3382,6 +3596,10 @@ async function init() {
     }
     if (page === "benchmarks") {
       await initBenchmarksPage();
+      return;
+    }
+    if (page === "job-applier") {
+      await initJobApplierPage();
       return;
     }
     await initEvidencePage();
