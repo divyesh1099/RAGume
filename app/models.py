@@ -331,6 +331,15 @@ class ProfileGraphNode(Base):
 
 class ProfileGraphEdge(Base):
     __tablename__ = "profile_graph_edges"
+    __table_args__ = (
+        UniqueConstraint(
+            "profile_id",
+            "source_node_id",
+            "target_node_id",
+            "relation_type",
+            name="uq_profile_graph_edge_identity",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     profile_id: Mapped[str] = mapped_column(ForeignKey("profiles.id"), nullable=False, index=True)

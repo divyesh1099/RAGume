@@ -53,7 +53,8 @@ pip install -e ".[dev]"
 uvicorn app.main:create_app --factory --reload
 ```
 
-Production-style local run:
+Production-style local run (after the explicit backup and Alembic steps in the
+[production-readiness runbook](docs/PRODUCTION_READINESS.md)):
 
 ```bash
 ./scripts/run_prod.sh
@@ -70,9 +71,11 @@ Pages:
 - `http://127.0.0.1:8000/wiki` for browsing the approved profile wiki
 - `http://127.0.0.1:8000/benchmarks` for running the parser benchmark against a gold resume dataset
 
-4. API docs remain available at:
+4. In local development, API docs remain available at:
 
 `http://127.0.0.1:8000/docs`
+
+Production-like environments disable API docs by default.
 
 ## Environment variables
 
@@ -123,11 +126,15 @@ If the home screen shows `Heuristic mode`, the most common cause is `ENABLE_LLM_
 If document cards show embeddings as disabled or failed, check `ENABLE_EMBEDDING_RETRIEVAL`, `OPENAI_BASE_URL`, and that your Ollama models are available locally.
 If you want parser-only resume extraction without API refinement, leave `ENABLE_RESUME_GPT_FORMATTER=false`.
 
-## Production demo setup
+## Production demo setup (single-instance pilot)
 
-If you want the project to feel like a real hosted product during the interview, use this path:
+The current deployment target is a controlled, single-instance pilot. It is not
+yet suitable for a multi-instance or broadly public service: SQLite, rate limits,
+and workload-concurrency gates are local to one web process. Keep public
+registration disabled and follow the complete [production-readiness
+runbook](docs/PRODUCTION_READINESS.md) before exposing the service.
 
-1. Prepare `.env` for a public HTTPS domain:
+For a pilot, prepare `.env` for a public HTTPS domain:
 
 ```bash
 APP_ENV=production
@@ -137,25 +144,39 @@ SESSION_COOKIE_SECURE=true
 SERVER_HOST=127.0.0.1
 SERVER_PORT=8000
 LOG_LEVEL=info
+PUBLIC_REGISTRATION_ENABLED=false
+BENCHMARKS_ENABLED=false
+API_DOCS_ENABLED=false
+RATE_LIMITS_ENABLED=true
+ENABLE_JOB_APPLIER=false
 ```
 
-If you test over plain `http://127.0.0.1` before the tunnel is live, temporarily keep `APP_ENV=development` or set `SESSION_COOKIE_SECURE=false` so browser login cookies still work locally.
+Production-like startup fails if the database is not at the Alembic head, if
+`ALLOWED_HOSTS=*`, or if Job Applier is enabled. Back up and rehearse the SQLite
+migration first, then apply it explicitly while the service is stopped:
 
-2. Start the app with the production runner:
+```bash
+APP_ENV=production uv run --frozen alembic upgrade head
+```
+
+Do not use `alembic stamp head` to adopt an existing database; that bypasses the
+legacy-shape and integrity checks in the baseline migration.
+
+Start the app with the production runner:
 
 ```bash
 ./scripts/run_prod.sh
 ```
 
-3. Check runtime status:
+Check runtime status:
 
 ```bash
-curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/health/live
-curl http://127.0.0.1:8000/health/ready
+curl --fail --show-error http://127.0.0.1:8000/health
+curl --fail --show-error http://127.0.0.1:8000/health/live
+curl --fail --show-error http://127.0.0.1:8000/health/ready
 ```
 
-4. Install the app as a user service so it comes back after restart:
+Install the app as a user service so it comes back after restart:
 
 ```bash
 ./scripts/install_user_service.sh
@@ -168,7 +189,7 @@ If you want the service to stay up after a full reboot before login, enable ling
 sudo loginctl enable-linger "$USER"
 ```
 
-5. Wire Cloudflare Tunnel to the local app:
+Wire Cloudflare Tunnel to the local app:
 
 - Copy `deploy/cloudflared/ragume.example.yml` to `deploy/cloudflared/ragume.yml`
 - Fill in your tunnel ID, credentials file path, and interview domain
@@ -183,14 +204,18 @@ cloudflared tunnel route dns <TUNNEL_ID_OR_NAME> resume.yourdomain.com
 cloudflared tunnel --config ./deploy/cloudflared/ragume.yml run <TUNNEL_ID_OR_NAME>
 ```
 
-The production pass in this repo adds:
+The pilot deployment baseline includes:
 
 - Secure cookie support for HTTPS domains
 - Host allowlisting for public deployments
-- GZip and request-ID middleware
+- Browser security headers, bounded request bodies, rate limits, and request IDs
 - Health, liveness, and readiness endpoints
-- Upload size limits and safer SQLite startup defaults
+- Fail-closed production schema checks with versioned Alembic migrations
 - `systemd` and Cloudflare Tunnel templates for startup automation
+
+The remaining production gates, backup/restore procedure, credential incident
+response, observability requirements, and exact verification commands are in
+[docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md).
 
 ## Core API flow
 
@@ -232,6 +257,11 @@ curl "http://127.0.0.1:8000/benchmark/latest"
 
 Give it a job posting URL and it opens a real, visible Chromium browser on your machine, navigates to the posting, and uses an LLM to fill in the application form from your profile data — pausing for you whenever it hits a login wall, CAPTCHA, or 2FA, and waiting for your explicit confirmation before clicking the final submit button. It never submits on its own.
 
+Job Applier is a local-development feature only. `APP_ENV=production`,
+`staging`, or `demo` refuses to start when `ENABLE_JOB_APPLIER=true`. Do not
+enable it in a hosted web process until browser sessions have durable worker
+ownership, leases, isolation, and recovery.
+
 **Setup** (off by default):
 
 ```bash
@@ -256,7 +286,12 @@ JOB_APPLIER_VISION_MODEL=qwen3-vl:8b
 
 When `JOB_APPLIER_VISION_MODEL` is set it takes priority over `JOB_APPLIER_MODEL` for the agent's decisions, since it has to be the one actually looking at the screenshot. Both are optional and unset by default — the agent works text-only otherwise.
 
-**Debugging what the agent actually saw and said.** The step log in the UI shows a summary, and the server console logs a truncated one-line-per-call summary too — but for the *exact* prompt sent and the *exact* raw response back, every model call is also appended, untruncated, to a local JSON Lines file at `JOB_APPLIER_LLM_LOG_PATH` (`./data/job-applier-llm-log.jsonl` by default). Each line is a full JSON record: `application_id`, `model`, the complete chat messages (any screenshot is replaced with a short placeholder, not dumped as raw base64), `raw_response`, the parsed action (or the parse error if it failed), and how long the call took. Tail it live or filter to one session:
+**Debugging model calls.** The step log in the local UI shows a summary.
+`JOB_APPLIER_LLM_LOG_PATH` (`./data/job-applier-llm-log.jsonl` by default)
+records PII-minimized metadata such as sizes and one-way digests. It does not
+store raw prompts, screenshots, form values, reasoning, or model responses.
+Restrict and rotate this log anyway because identifiers and timing metadata can
+still be sensitive. Tail it locally or filter to one session:
 
 ```bash
 tail -f data/job-applier-llm-log.jsonl

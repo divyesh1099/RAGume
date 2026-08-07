@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Verify Python syntax
+        run: uv run python -m compileall -q app migrations
+
+      - name: Verify browser JavaScript syntax
+        run: |
+          find app/static -type f -name '*.js' -print0 \
+            | xargs -0 -n1 node --check
+
+      - name: Audit runtime dependencies
+        run: |
+          uv export --frozen --no-dev --no-emit-project --no-annotate --no-header \
+            --output-file /tmp/ragume-audit-requirements.txt
+          uv run pip-audit --requirement /tmp/ragume-audit-requirements.txt
+
+      - name: Run test suite
+        env:
+          APP_ENV: test
+          ENABLE_LLM_EXTRACTOR: "false"
+          ENABLE_EMBEDDING_RETRIEVAL: "false"
+          ENABLE_RESUME_NER: "false"
+          ENABLE_RESUME_GPT_FORMATTER: "false"
+          ENABLE_JOB_APPLIER: "false"
+        run: uv run pytest -q

@@ -31,7 +31,39 @@ class Settings(BaseSettings):
     session_cookie_secure: bool | None = None
     session_cookie_domain: str | None = None
     session_cookie_samesite: str = "lax"
+    public_registration_enabled: bool | None = None
+    benchmarks_enabled: bool | None = None
+    api_docs_enabled: bool | None = None
+    rate_limits_enabled: bool = True
     max_upload_size_mb: int = Field(default=25, ge=1, le=200)
+    max_batch_files: int = Field(default=10, ge=1, le=50)
+    max_batch_total_size_mb: int = Field(default=50, ge=1, le=1_000)
+    max_extracted_text_chars: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
+    max_document_pages: int = Field(default=100, ge=1, le=2_000)
+    max_document_chunks: int = Field(default=5_000, ge=10, le=50_000)
+    max_document_archive_entries: int = Field(default=2_048, ge=10, le=20_000)
+    max_document_archive_directory_mb: int = Field(default=8, ge=1, le=128)
+    max_document_uncompressed_mb: int = Field(default=64, ge=1, le=1_000)
+    max_document_compression_ratio: float = Field(default=200.0, ge=1.0, le=1_000.0)
+    max_document_xml_part_mb: int = Field(default=16, ge=1, le=256)
+    max_pdf_objects: int = Field(default=100_000, ge=1_000, le=1_000_000)
+    max_pdf_page_dimension: float = Field(default=10_000.0, ge=100.0, le=100_000.0)
+    max_pdf_page_area: float = Field(default=25_000_000.0, ge=10_000.0, le=1_000_000_000.0)
+    max_pdf_image_pixels: int = Field(default=40_000_000, ge=10_000, le=1_000_000_000)
+    max_pdf_total_image_pixels: int = Field(
+        default=100_000_000,
+        ge=10_000,
+        le=5_000_000_000,
+    )
+    max_document_layout_items: int = Field(default=50_000, ge=100, le=500_000)
+    max_document_embedded_resources: int = Field(default=10_000, ge=10, le=100_000)
+    max_docx_paragraphs: int = Field(default=50_000, ge=100, le=500_000)
+    max_extracted_text_lines: int = Field(default=50_000, ge=100, le=500_000)
+    max_extracted_text_segments: int = Field(default=100_000, ge=100, le=1_000_000)
+    max_json_body_size_mb: int = Field(default=1, ge=1, le=10)
+    max_concurrent_ingestions: int = Field(default=2, ge=1, le=16)
+    max_concurrent_research: int = Field(default=4, ge=1, le=32)
+    max_concurrent_benchmarks: int = Field(default=1, ge=1, le=4)
     gzip_minimum_size: int = Field(default=512, ge=100, le=500000)
     database_url: str = "sqlite:///./data/app.db"
     uploads_dir: str = "./data/uploads"
@@ -52,6 +84,8 @@ class Settings(BaseSettings):
     openai_base_url: str | None = None  # Supports local OpenAI-compatible backends like Ollama.
     openai_model: str = "gpt-4.1-mini"
     openai_embedding_model: str = "text-embedding-3-small"
+    openai_timeout_seconds: float = Field(default=60.0, ge=1.0, le=300.0)
+    openai_max_retries: int = Field(default=1, ge=0, le=5)
     correction_embedding_provider: str = "openai"
     correction_local_embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     correction_local_embedding_cache_dir: str | None = "./data/model-cache"
@@ -105,10 +139,12 @@ class Settings(BaseSettings):
     # job_applier_model - is used, since it needs to be able to interpret the image.
     job_applier_vision_model: str | None = None
     job_applier_max_steps: int = Field(default=40, ge=5, le=150)
+    # Root directory; the applier derives a separate persistent Chromium profile for each user
+    # (or each legacy unowned profile) and prevents concurrent reuse of that profile.
     job_applier_user_data_dir: str = "./data/job-applier-profile"
-    # Full request/response pairs (JSON Lines, one exchange per line) for every model call the
-    # agent makes - the console log is a truncated summary meant for live tailing; this file is
-    # the untruncated record for after-the-fact debugging of exactly what was asked and answered.
+    job_applier_submit_confirmation_ttl_seconds: int = Field(default=300, ge=30, le=900)
+    # PII-minimized request/response metadata (JSON Lines, one exchange per model call). Prompt,
+    # screenshot, form-value, reasoning, and raw-response content is represented only by size/hash.
     job_applier_llm_log_path: str = "./data/job-applier-llm-log.jsonl"
 
     model_config = SettingsConfigDict(
@@ -213,8 +249,34 @@ class Settings(BaseSettings):
         return self.app_env in {"production", "staging", "demo"}
 
     @property
+    def production_like(self) -> bool:
+        return self.app_env in {"production", "staging", "demo"}
+
+    @property
+    def public_registration_enabled_effective(self) -> bool:
+        if self.public_registration_enabled is not None:
+            return self.public_registration_enabled
+        return not self.production_like
+
+    @property
+    def benchmarks_enabled_effective(self) -> bool:
+        if self.benchmarks_enabled is not None:
+            return self.benchmarks_enabled
+        return not self.production_like
+
+    @property
+    def api_docs_enabled_effective(self) -> bool:
+        if self.api_docs_enabled is not None:
+            return self.api_docs_enabled
+        return not self.production_like
+
+    @property
     def max_upload_size_bytes(self) -> int:
         return self.max_upload_size_mb * 1024 * 1024
+
+    @property
+    def max_batch_total_size_bytes(self) -> int:
+        return self.max_batch_total_size_mb * 1024 * 1024
 
 
 @lru_cache

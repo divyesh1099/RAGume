@@ -1,8 +1,13 @@
 import datetime as dt
+import hashlib
 import logging
+import math
+import os
 import shutil
+import threading
 import time
 import uuid
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +17,23 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings, get_settings
 from app.db import get_session_async, init_db, init_engine, session_scope
-from app.models import Claim, Document, JobApplication, Profile, ProfileClaim, ProfileGraphEdge, ProfileGraphNode, User
+from app.models import (
+    Claim,
+    Document,
+    JobApplication,
+    Profile,
+    ProfileClaim,
+    ProfileGraphEdge,
+    ProfileGraphNode,
+    StructuredProfileClaim,
+    User,
+)
 from app.schemas import (
     AuthSessionRead,
     BenchmarkDatasetRead,
@@ -37,7 +54,9 @@ from app.schemas import (
     EvidenceChunkRead,
     JobApplicationRead,
     JobApplicationStartRequest,
+    JobDescriptionCompanyExtractRequest,
     JobDescriptionParseResponse,
+    JobDescriptionResearchRequest,
     LoginRequest,
     ProfileClaimRead,
     ProfileCreateRequest,
@@ -55,6 +74,9 @@ from app.schemas import (
     ReviewClaimRequest,
     SearchRequest,
     SearchResponse,
+    StructuredProfileClaimRead,
+    StructuredProfileClaimUpdateRequest,
+    StructuredProfileReviewRead,
     UserRead,
 )
 from app.services.benchmarking import benchmark_dataset_summary, load_latest_benchmark_report, run_resume_benchmark
@@ -68,6 +90,7 @@ from app.services.auth import (
 )
 from app.services.claim_extractor import extract_claims_for_document, fetch_chunk_evidence
 from app.services.claim_utils import assess_claim_evidence, extract_claim_entities
+from app.services.correction_resolver import maybe_record_correction_rule
 from app.services.documents import cleanup_document_storage, delete_document_evidence, ingest_uploaded_document
 from app.services.embeddings import embedding_available
 from app.services.company_research import extract_company_from_jd, research_company_and_job
@@ -81,6 +104,7 @@ from app.services.job_applier import (
 )
 from app.services.job_descriptions import parse_uploaded_job_description
 from app.services.openai_compat import client_available
+from app.services.parsing_limits import DocumentLimitError
 from app.services.parser_backends import (
     compare_resume_parser_backends,
     resolve_resume_parser_backend,
@@ -96,8 +120,16 @@ from app.services.profile_memory import (
     update_manual_profile_overrides,
 )
 from app.services.profile_studio import (
+    accept_all_structured_profile_claims,
+    build_structured_profile_review,
+    clear_canonical_profile,
+    document_structured_claims_need_sync,
     rollback_profile_after_evidence_delete,
+    resolve_structured_profile_claim,
+    save_canonical_profile_from_structured_claims,
+    serialize_structured_profile_claim,
     sync_document_structured_profile_claims,
+    update_structured_profile_claim,
 )
 from app.services.profile_graph import sync_profile_graph
 from app.services.profiles import (
@@ -114,14 +146,173 @@ from app.services.resume_generator import generate_and_store_resume
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 LOGGER = logging.getLogger("ragume.app")
-UPLOAD_LIMITED_PATHS = {
-    "/documents/upload",
-    "/documents/upload-batch",
-    "/job-description/parse",
+MEBIBYTE = 1024 * 1024
+
+# This is a bounded single-process safety net, not a substitute for a shared
+# limiter at the public ingress when the application runs with multiple workers.
+RATE_LIMIT_RULES: dict[tuple[str, str], tuple[str, int, int]] = {
+    ("POST", "/auth/register"): ("register", 5, 600),
+    ("POST", "/auth/login"): ("login", 10, 60),
+    ("POST", "/documents/upload"): ("upload", 12, 60),
+    ("POST", "/documents/upload-batch"): ("upload", 12, 60),
+    ("POST", "/job-description/parse"): ("upload", 12, 60),
+    ("POST", "/job-description/extract-company"): ("research", 20, 60),
+    ("POST", "/job-description/research"): ("research", 10, 60),
+    ("POST", "/benchmark/run"): ("benchmark", 2, 3600),
+    ("POST", "/job-applications/start"): ("job_start", 5, 300),
 }
 
 
-async def get_app_settings(request: Request) -> Settings:
+class InMemoryRateLimiter:
+    """Bounded sliding-window limiter keyed by session or direct client IP."""
+
+    def __init__(self, *, max_keys: int = 10_000) -> None:
+        self._events: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+        self._max_keys = max_keys
+
+    @staticmethod
+    def _client_key(request: Request, bucket: str) -> str:
+        # Login and registration must remain IP-bound because no trusted session
+        # exists yet. Authenticated operations use a one-way session digest so
+        # raw bearer material never enters limiter state or logs.
+        if bucket not in {"login", "register"}:
+            token = request.cookies.get(SESSION_COOKIE_NAME)
+            if token:
+                return f"session:{hashlib.sha256(token.encode('utf-8')).hexdigest()[:24]}"
+        host = request.client.host if request.client else "unknown"
+        return f"client:{host}"
+
+    def check(self, request: Request) -> tuple[int, int] | None:
+        rule = RATE_LIMIT_RULES.get((request.method.upper(), request.url.path))
+        if rule is None:
+            return None
+
+        bucket, limit, window_seconds = rule
+        key = (bucket, self._client_key(request, bucket))
+        now = time.monotonic()
+        cutoff = now - window_seconds
+
+        with self._lock:
+            events = self._events.get(key)
+            if events is None:
+                events = deque()
+                self._events[key] = events
+            else:
+                self._events.move_to_end(key)
+
+            while events and events[0] <= cutoff:
+                events.popleft()
+
+            if len(events) >= limit:
+                retry_after = max(1, math.ceil(window_seconds - (now - events[0])))
+                return limit, retry_after
+
+            events.append(now)
+            while len(self._events) > self._max_keys:
+                self._events.popitem(last=False)
+
+        return None
+
+
+def request_body_limit_bytes(method: str, path: str, settings: Settings) -> int | None:
+    if method.upper() not in {"POST", "PUT", "PATCH"}:
+        return None
+    # Multipart framing is counted by ASGI but not by the per-file service
+    # limits, so reserve a small fixed envelope for field headers/boundaries.
+    if path == "/documents/upload-batch":
+        return settings.max_batch_total_size_bytes + MEBIBYTE
+    if path in {"/documents/upload", "/job-description/parse"}:
+        return settings.max_upload_size_bytes + MEBIBYTE
+    return settings.max_json_body_size_mb * MEBIBYTE
+
+
+class RequestBodyLimitMiddleware:
+    """Bound and replay ASGI request bytes before multipart parsing occurs."""
+
+    def __init__(self, app: ASGIApp, *, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = request_body_limit_bytes(
+            str(scope.get("method") or "GET"),
+            str(scope.get("path") or ""),
+            self.settings,
+        )
+        if limit is None:
+            await self.app(scope, receive, send)
+            return
+
+        # Keep the stream as individual ASGI messages, avoiding another
+        # aggregate copy. The upper bound is explicit (51 MiB by default for a
+        # batch and 1 MiB for ordinary mutation APIs), and expensive-workload
+        # concurrency is already acquired by the outer request middleware.
+        buffered_messages: list[Message] = []
+        received = 0
+        while True:
+            message = await receive()
+            buffered_messages.append(message)
+            if message["type"] == "http.disconnect":
+                break
+            if message["type"] != "http.request":
+                continue
+            received += len(message.get("body", b""))
+            if received > limit:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request body exceeds the configured upload or API body limit."},
+                )
+                await response(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        message_index = 0
+
+        async def replay_receive() -> Message:
+            nonlocal message_index
+            if message_index < len(buffered_messages):
+                message = buffered_messages[message_index]
+                message_index += 1
+                return message
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
+def expensive_workload_group(request: Request) -> str | None:
+    method = request.method.upper()
+    path = request.url.path
+    if method == "POST" and (
+        path in {"/documents/upload", "/documents/upload-batch", "/search"}
+        or (
+            path.startswith("/documents/")
+            and path.endswith(("/reparse", "/parser-comparisons", "/extract-claims"))
+        )
+    ):
+        return "ingestion"
+    if method == "GET" and path == "/profile/studio/review":
+        return "ingestion"
+    if method == "POST" and path == "/profile/studio/rebuild":
+        return "ingestion"
+    if method == "POST" and path in {
+        "/job-description/extract-company",
+        "/job-description/research",
+        "/resume/generate",
+        "/profile/studio/save",
+    }:
+        return "research"
+    if method == "POST" and path == "/benchmark/run":
+        return "benchmark"
+    return None
+
+
+def get_app_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
@@ -188,8 +379,10 @@ def readiness_payload(settings: Settings) -> dict[str, Any]:
         ("uploads_dir", settings.uploads_dir),
         ("benchmark_reports_dir", settings.benchmark_reports_dir),
     ):
+        path = Path(path_value)
         try:
-            Path(path_value).mkdir(parents=True, exist_ok=True)
+            if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+                raise OSError("runtime directory is missing or not writable")
             checks[label] = "ok"
         except OSError as exc:
             checks[label] = f"error:{exc.__class__.__name__}"
@@ -203,20 +396,68 @@ def readiness_payload(settings: Settings) -> dict[str, Any]:
 
 
 def request_exceeds_upload_limit(request: Request, settings: Settings) -> bool:
-    if request.method.upper() not in {"POST", "PUT", "PATCH"}:
-        return False
-    if request.url.path not in UPLOAD_LIMITED_PATHS:
+    body_limit = request_body_limit_bytes(request.method, request.url.path, settings)
+    if body_limit is None:
         return False
     content_length = request.headers.get("content-length")
     if not content_length:
         return False
     try:
-        return int(content_length) > settings.max_upload_size_bytes
+        return int(content_length) > body_limit
     except ValueError:
         return False
 
 
-async def get_current_user(
+def apply_security_headers(response: Response, request: Request, settings: Settings) -> None:
+    """Apply an origin-enforced browser security and privacy baseline."""
+    csp_directives = [
+        "default-src 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+        "form-action 'self'",
+        "script-src 'self' https://cdnjs.cloudflare.com",
+        "style-src 'self'",
+        "style-src-attr 'unsafe-inline'",
+        "font-src 'self' data:",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+    ]
+    if settings.session_cookie_secure_effective:
+        csp_directives.append("upgrade-insecure-requests")
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+    response.headers["Content-Security-Policy"] = "; ".join(csp_directives)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = (
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
+    )
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+
+    if request.url.path.startswith("/assets/"):
+        response.headers.setdefault("Cache-Control", "public, max-age=3600, must-revalidate")
+    else:
+        # HTML and authenticated resume/profile APIs can contain sensitive data.
+        response.headers.setdefault("Cache-Control", "no-store")
+
+
+def has_reviewed_canonical_profile(profile: Profile) -> bool:
+    canonical = (profile.profile_data or {}).get("canonical")
+    if not isinstance(canonical, dict):
+        return False
+    identity = canonical.get("identity") or {}
+    if any(identity.get(field) for field in ("full_name", "headline", "summary", "emails", "phones")):
+        return True
+    return any(
+        canonical.get(section)
+        for section in ("skills", "work_experience", "education", "projects", "certifications")
+    )
+
+
+def get_current_user(
     request: Request,
     session: Session = Depends(get_session_async),
 ) -> User:
@@ -227,6 +468,17 @@ def ensure_document_in_profile(document: Document | None, profile: Profile) -> D
     if document is None or document.profile_id != profile.id:
         raise HTTPException(status_code=404, detail="Document not found in the selected profile.")
     return document
+
+
+def ensure_structured_claim_in_profile(
+    session: Session,
+    claim_id: str,
+    profile: Profile,
+) -> StructuredProfileClaim:
+    try:
+        return resolve_structured_profile_claim(session, profile=profile, claim_id=claim_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 def ensure_claim_in_profile(session: Session, claim: Claim | None, profile: Profile) -> Claim:
@@ -338,7 +590,7 @@ def apply_claim_review(
 ) -> None:
     claim.status = status
     claim.review_note = note
-    claim.reviewed_at = dt.datetime.now(dt.UTC)
+    claim.reviewed_at = None if status == "pending" else dt.datetime.now(dt.UTC)
 
     profile_claim = session.scalar(select(ProfileClaim).where(ProfileClaim.claim_id == claim.id))
     if status == "approved":
@@ -400,18 +652,18 @@ def auto_process_document(
         max_claims=min(settings.max_claims_per_run, 8),
     )
     for claim in claims:
-        apply_claim_review(
-            session,
-            claim,
-            status="approved",
-            note="Auto-approved from uploaded evidence.",
-        )
+        # Extracted claims are suggestions until a person reviews them.  Keeping
+        # them pending prevents parser/LLM output from silently becoming trusted
+        # profile memory.
+        apply_claim_review(session, claim, status="pending")
 
-    sync_profile_graph(session)
+    sync_profile_graph(session, profile_id=profile.id)
     rebuild_profile_overview(session, profile, settings)
-    generate_and_store_resume(session, profile)
-    session.commit()
-    session.refresh(document)
+    profile_data = dict(profile.profile_data or {})
+    profile_data["generated_resume"] = ""
+    profile_data["generated_cv"] = ""
+    profile.profile_data = profile_data
+    session.flush()
 
     auto_sections = [
         key
@@ -426,7 +678,7 @@ def auto_process_document(
         ) or (key != "identity" and insights.get(key))
     ]
     warnings = [*profile_warnings, *claim_warnings]
-    return len(claims), auto_sections, warnings
+    return 0, auto_sections, warnings
 
 
 def ingest_and_process_uploaded_document(
@@ -481,8 +733,7 @@ def refresh_document_profile(
     sync_document_structured_profile_claims(session, profile, document, settings=settings)
 
     rebuild_profile_overview(session, profile, settings)
-    session.commit()
-    session.refresh(document)
+    session.flush()
 
     auto_sections = [
         key
@@ -525,33 +776,86 @@ def clear_session_cookie(response: Response, settings: Settings) -> None:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     resolved_settings = settings or get_settings()
+    if resolved_settings.production_like and resolved_settings.enable_job_applier:
+        raise RuntimeError(
+            "Job Applier cannot run in a production-like web process yet. "
+            "Keep ENABLE_JOB_APPLIER=false until it has durable worker ownership and leases."
+        )
+    if resolved_settings.production_like and resolved_settings.allowed_host_list == ["*"]:
+        raise RuntimeError("Wildcard ALLOWED_HOSTS is forbidden in production-like environments.")
     configure_logging(resolved_settings)
     ensure_runtime_directories(resolved_settings)
     init_engine(resolved_settings.database_url)
-    init_db()
-    with session_scope() as session:
-        sync_profile_graph(session)
-        reconciled = reconcile_stale_applications(session)
-        session.commit()
-    if reconciled:
-        LOGGER.info("job_applier_reconciled_stale_applications count=%s", reconciled)
+    # The application environment passed to this factory is authoritative. In
+    # production-like environments startup must only inspect schema state; an
+    # explicit deployment migration owns every database change.
+    init_db(app_env=resolved_settings.app_env)
+    if resolved_settings.enable_job_applier:
+        # Production-like environments were rejected above. This reconciliation
+        # exists only for the single-process local developer workflow.
+        with session_scope() as session:
+            reconciled = reconcile_stale_applications(session)
+            session.commit()
+        if reconciled:
+            LOGGER.info("job_applier_reconciled_stale_applications count=%s", reconciled)
 
     app = FastAPI(
         title=resolved_settings.app_name,
         version=resolved_settings.app_version,
         description="Evidence-backed profile claim engine for resume RAG.",
+        docs_url="/docs" if resolved_settings.api_docs_enabled_effective else None,
+        redoc_url="/redoc" if resolved_settings.api_docs_enabled_effective else None,
+        openapi_url="/openapi.json" if resolved_settings.api_docs_enabled_effective else None,
     )
     app.state.settings = resolved_settings
+    app.state.rate_limiter = InMemoryRateLimiter()
+    app.state.workload_gates = {
+        "ingestion": threading.BoundedSemaphore(resolved_settings.max_concurrent_ingestions),
+        "research": threading.BoundedSemaphore(resolved_settings.max_concurrent_research),
+        "benchmark": threading.BoundedSemaphore(resolved_settings.max_concurrent_benchmarks),
+    }
     app.add_middleware(GZipMiddleware, minimum_size=resolved_settings.gzip_minimum_size)
     if resolved_settings.allowed_host_list != ["*"]:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=resolved_settings.allowed_host_list)
+    app.add_middleware(RequestBodyLimitMiddleware, settings=resolved_settings)
     app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
+
+    @app.exception_handler(DocumentLimitError)
+    def document_limit_error_handler(request: Request, exc: DocumentLimitError) -> JSONResponse:
+        payload: dict[str, str] = {"detail": str(exc)}
+        request_id = getattr(request.state, "request_id", None)
+        if request_id:
+            payload["request_id"] = request_id
+        return JSONResponse(status_code=413, content=payload)
 
     @app.middleware("http")
     async def request_context_middleware(request: Request, call_next):
         request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
         request.state.request_id = request_id
         start = time.perf_counter()
+
+        if resolved_settings.rate_limits_enabled:
+            rate_limit = app.state.rate_limiter.check(request)
+            if rate_limit is not None:
+                limit, retry_after = rate_limit
+                LOGGER.warning(
+                    "request_rejected request_id=%s method=%s path=%s reason=rate_limited",
+                    request_id,
+                    request.method,
+                    request.url.path,
+                )
+                response = JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": "Too many requests. Try again later.",
+                        "request_id": request_id,
+                    },
+                )
+                response.headers["Retry-After"] = str(retry_after)
+                response.headers["X-RateLimit-Limit"] = str(limit)
+                response.headers["X-Request-ID"] = request_id
+                apply_security_headers(response, request, resolved_settings)
+                return response
 
         if request_exceeds_upload_limit(request, resolved_settings):
             LOGGER.warning(
@@ -563,13 +867,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response = JSONResponse(
                 status_code=413,
                 content={
-                    "detail": (
-                        f"Request body exceeds the {resolved_settings.max_upload_size_mb} MB upload limit."
-                    ),
+                    "detail": "Request body exceeds the configured upload limit or API body limit.",
                     "request_id": request_id,
                 },
             )
             response.headers["X-Request-ID"] = request_id
+            apply_security_headers(response, request, resolved_settings)
+            return response
+
+        workload_group = expensive_workload_group(request)
+        workload_gate = app.state.workload_gates.get(workload_group) if workload_group else None
+        if workload_gate is not None and not workload_gate.acquire(blocking=False):
+            LOGGER.warning(
+                "request_rejected request_id=%s method=%s path=%s reason=workload_saturated group=%s",
+                request_id,
+                request.method,
+                request.url.path,
+                workload_group,
+            )
+            response = JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "This service is busy with expensive work. Try again shortly.",
+                    "request_id": request_id,
+                },
+            )
+            response.headers["Retry-After"] = "5"
+            response.headers["X-Request-ID"] = request_id
+            apply_security_headers(response, request, resolved_settings)
             return response
 
         try:
@@ -584,9 +909,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 elapsed_ms,
             )
             raise
+        finally:
+            if workload_gate is not None:
+                workload_gate.release()
 
         elapsed_ms = (time.perf_counter() - start) * 1000
         response.headers["X-Request-ID"] = request_id
+        apply_security_headers(response, request, resolved_settings)
         LOGGER.info(
             "request_complete request_id=%s method=%s path=%s status_code=%s duration_ms=%.2f",
             request_id,
@@ -606,39 +935,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     @app.get("/", include_in_schema=False)
-    async def index() -> FileResponse:
+    def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> Response:
+        # Avoid a noisy browser 404 until a branded icon is introduced.
+        return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.get("/capabilities", include_in_schema=False)
+    def capabilities() -> dict[str, bool]:
+        return {
+            "public_registration": resolved_settings.public_registration_enabled_effective,
+            "benchmarks": resolved_settings.benchmarks_enabled_effective,
+            "job_applier": resolved_settings.enable_job_applier,
+            "api_docs": resolved_settings.api_docs_enabled_effective,
+        }
+
     @app.get("/job", include_in_schema=False)
-    async def job_page() -> FileResponse:
+    def job_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "job.html")
 
+    @app.get("/profile", include_in_schema=False)
+    def profile_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "profile.html")
+
     @app.get("/benchmarks", include_in_schema=False)
-    async def benchmarks_page() -> FileResponse:
+    def benchmarks_page() -> FileResponse:
+        if not resolved_settings.benchmarks_enabled_effective:
+            raise HTTPException(status_code=404, detail="Benchmarks are disabled on this server.")
         return FileResponse(STATIC_DIR / "benchmarks.html")
 
     @app.get("/job-applier", include_in_schema=False)
-    async def job_applier_page() -> FileResponse:
+    def job_applier_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "job-applier.html")
 
     @app.get("/login", include_in_schema=False)
-    async def login_page() -> FileResponse:
+    def login_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "login.html")
 
     @app.get("/register", include_in_schema=False)
-    async def register_page() -> FileResponse:
+    def register_page() -> FileResponse:
+        if not resolved_settings.public_registration_enabled_effective:
+            raise HTTPException(status_code=404, detail="Public registration is disabled on this server.")
         return FileResponse(STATIC_DIR / "register.html")
 
     @app.get("/profiles/select", include_in_schema=False)
-    async def profile_select_page() -> FileResponse:
+    def profile_select_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "profiles.html")
 
     @app.get("/resume", include_in_schema=False)
-    async def resume_page() -> FileResponse:
+    def resume_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "resume.html")
 
     @app.get("/resume/content")
-    async def get_resume_content(
+    def get_resume_content(
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -651,12 +1002,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/resume/generate")
-    async def generate_resume_route(
+    def generate_resume_route(
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
     ) -> dict[str, str]:
         profile = resolve_profile(session, current_user, profile_id)
+        if not has_reviewed_canonical_profile(profile):
+            raise HTTPException(
+                status_code=409,
+                detail="Review and save at least one canonical profile claim before generating a resume.",
+            )
         generate_and_store_resume(session, profile)
         session.commit()
         session.refresh(profile)
@@ -667,7 +1023,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/health")
-    async def health() -> dict[str, Any]:
+    def health() -> dict[str, Any]:
         return {
             **runtime_status_payload(resolved_settings),
             "status": "ok",
@@ -675,7 +1031,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/health/live")
-    async def health_live() -> dict[str, Any]:
+    def health_live() -> dict[str, Any]:
         return {
             "status": "ok",
             "timestamp": dt.datetime.now(dt.UTC).isoformat(),
@@ -684,47 +1040,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/health/ready")
-    async def health_ready() -> dict[str, Any]:
-        return readiness_payload(resolved_settings)
+    def health_ready() -> Response:
+        payload = readiness_payload(resolved_settings)
+        return JSONResponse(status_code=200 if payload["status"] == "ready" else 503, content=payload)
 
     @app.post("/auth/register", response_model=AuthSessionRead)
-    async def register(
+    def register(
         payload: RegisterRequest,
         response: Response,
         session: Session = Depends(get_session_async),
     ) -> AuthSessionRead:
-        user = create_user(session, payload.full_name, payload.email, payload.password)
-        _, raw_token = create_user_session(session, user)
+        if not resolved_settings.public_registration_enabled_effective:
+            raise HTTPException(status_code=404, detail="Public registration is disabled on this server.")
+        try:
+            user = create_user(session, payload.full_name, payload.email, payload.password)
+            _, raw_token = create_user_session(session, user)
+            session.commit()
+            session.refresh(user)
+        except IntegrityError as exc:
+            session.rollback()
+            raise HTTPException(status_code=409, detail="An account with that email already exists.") from exc
+        except BaseException:
+            session.rollback()
+            raise
         set_session_cookie(response, raw_token, resolved_settings)
         return AuthSessionRead(user=serialize_user(user))
 
     @app.post("/auth/login", response_model=AuthSessionRead)
-    async def login(
+    def login(
         payload: LoginRequest,
         response: Response,
         session: Session = Depends(get_session_async),
     ) -> AuthSessionRead:
         user = authenticate_user(session, payload.email, payload.password)
-        _, raw_token = create_user_session(session, user)
+        try:
+            _, raw_token = create_user_session(session, user)
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
         set_session_cookie(response, raw_token, resolved_settings)
         return AuthSessionRead(user=serialize_user(user))
 
     @app.post("/auth/logout")
-    async def logout(
+    def logout(
         request: Request,
         response: Response,
         session: Session = Depends(get_session_async),
     ) -> dict[str, str]:
         revoke_session(session, request.cookies.get(SESSION_COOKIE_NAME))
+        session.commit()
         clear_session_cookie(response, resolved_settings)
         return {"status": "logged_out"}
 
     @app.get("/auth/session", response_model=AuthSessionRead)
-    async def auth_session(current_user: User = Depends(get_current_user)) -> AuthSessionRead:
+    def auth_session(current_user: User = Depends(get_current_user)) -> AuthSessionRead:
         return AuthSessionRead(user=serialize_user(current_user))
 
     @app.post("/job-description/parse", response_model=JobDescriptionParseResponse)
-    async def parse_job_description(
+    def parse_job_description(
         file: UploadFile,
         current_user: User = Depends(get_current_user),
         app_settings: Settings = Depends(get_app_settings),
@@ -738,15 +1112,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/job-description/extract-company")
-    async def extract_company_name_from_jd(
-        payload: dict,
+    def extract_company_name_from_jd(
+        payload: JobDescriptionCompanyExtractRequest,
         current_user: User = Depends(get_current_user),
         app_settings: Settings = Depends(get_app_settings),
     ) -> dict:
         del current_user
-        jd_text = (payload.get("jd_text") or "").strip()
-        if not jd_text:
-            raise HTTPException(status_code=400, detail="jd_text is required.")
+        jd_text = payload.jd_text
         if not client_available(app_settings):
             raise HTTPException(status_code=503, detail="LLM client not configured.")
         return extract_company_from_jd(
@@ -754,40 +1126,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             api_key=app_settings.openai_api_key,
             base_url=app_settings.openai_base_url,
             model=app_settings.openai_model,
+            timeout_seconds=app_settings.openai_timeout_seconds,
+            max_retries=app_settings.openai_max_retries,
         )
 
     @app.post("/job-description/research")
-    async def research_job_company(
-        payload: dict,
+    def research_job_company(
+        payload: JobDescriptionResearchRequest,
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
         app_settings: Settings = Depends(get_app_settings),
         session: Session = Depends(get_session_async),
     ) -> dict:
-        company_name = (payload.get("company_name") or "").strip()
-        job_title = (payload.get("job_title") or "").strip()
-        jd_text = (payload.get("jd_text") or "").strip()
-
-        if not company_name:
-            raise HTTPException(status_code=400, detail="company_name is required.")
+        company_name = payload.company_name
+        job_title = payload.job_title
+        jd_text = payload.jd_text
         if not client_available(app_settings):
             raise HTTPException(status_code=503, detail="LLM client not configured.")
 
         # Build a short profile summary for salary context
         profile_summary = ""
         if profile_id:
-            try:
-                profile = resolve_profile(session, profile_id, current_user.id)
-                auto = (profile.profile_data or {}).get("auto") or {}
-                identity = auto.get("identity") or {}
-                work = auto.get("work_experience") or []
-                skills = auto.get("skills") or []
+            profile = resolve_profile(session, current_user, profile_id)
+            canonical = (profile.profile_data or {}).get("canonical") or {}
+            if isinstance(canonical, dict):
+                identity = canonical.get("identity") or {}
+                work = canonical.get("work_experience") or []
+                skills = canonical.get("skills") or []
                 years_exp = len(work)
                 headline = identity.get("headline") or identity.get("current_position") or ""
                 skill_sample = ", ".join(str(s) for s in skills[:8])
                 profile_summary = f"{headline}; {years_exp} roles; skills: {skill_sample}"
-            except Exception:
-                pass
 
         return research_company_and_job(
             company_name=company_name,
@@ -797,41 +1166,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             api_key=app_settings.openai_api_key,
             base_url=app_settings.openai_base_url,
             fallback_model=app_settings.openai_model,
+            timeout_seconds=app_settings.openai_timeout_seconds,
+            max_retries=app_settings.openai_max_retries,
         )
 
     @app.get("/resume-parsers", response_model=list[ResumeParserBackendRead])
-    async def list_resume_parsers(
+    def list_resume_parsers(
         current_user: User = Depends(get_current_user),
     ) -> list[ResumeParserBackendRead]:
         del current_user
         return [ResumeParserBackendRead(**item) for item in resume_parser_backends(resolved_settings)]
 
     @app.get("/benchmark/dataset", response_model=BenchmarkDatasetRead)
-    async def get_benchmark_dataset(
+    def get_benchmark_dataset(
         current_user: User = Depends(get_current_user),
         app_settings: Settings = Depends(get_app_settings),
     ) -> BenchmarkDatasetRead:
         del current_user
+        if not app_settings.benchmarks_enabled_effective:
+            raise HTTPException(status_code=404, detail="Benchmarks are disabled on this server.")
         return BenchmarkDatasetRead(**benchmark_dataset_summary(app_settings))
 
     @app.get("/benchmark/latest", response_model=BenchmarkRunRead)
-    async def get_latest_benchmark_report(
+    def get_latest_benchmark_report(
         current_user: User = Depends(get_current_user),
         app_settings: Settings = Depends(get_app_settings),
     ) -> BenchmarkRunRead:
         del current_user
+        if not app_settings.benchmarks_enabled_effective:
+            raise HTTPException(status_code=404, detail="Benchmarks are disabled on this server.")
         latest = load_latest_benchmark_report(app_settings)
         if not latest:
             raise HTTPException(status_code=404, detail="No saved benchmark report yet.")
         return BenchmarkRunRead(**latest)
 
     @app.post("/benchmark/run", response_model=BenchmarkRunRead)
-    async def run_benchmark(
+    def run_benchmark(
         payload: BenchmarkRunRequest,
         current_user: User = Depends(get_current_user),
         app_settings: Settings = Depends(get_app_settings),
     ) -> BenchmarkRunRead:
         del current_user
+        if not app_settings.benchmarks_enabled_effective:
+            raise HTTPException(status_code=404, detail="Benchmarks are disabled on this server.")
         try:
             parser_choice = validate_resume_parser_choice(app_settings, payload.parser_backend)
         except ValueError as exc:
@@ -847,14 +1224,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return BenchmarkRunRead(**report)
 
     @app.get("/profiles", response_model=list[ProfileRead])
-    async def list_profiles(
+    def list_profiles(
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
     ) -> list[ProfileRead]:
         return [ProfileRead(**item) for item in build_profile_summaries_for_user(session, current_user)]
 
     @app.post("/profiles", response_model=ProfileRead)
-    async def create_profile_route(
+    def create_profile_route(
         payload: ProfileCreateRequest,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -864,7 +1241,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return ProfileRead(**profile_row)
 
     @app.patch("/profiles/{profile_id}", response_model=ProfileRead)
-    async def rename_profile_route(
+    def rename_profile_route(
         profile_id: str,
         payload: ProfileUpdateRequest,
         current_user: User = Depends(get_current_user),
@@ -876,7 +1253,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return ProfileRead(**profile_row)
 
     @app.delete("/profiles/{profile_id}")
-    async def delete_profile_route(
+    def delete_profile_route(
         profile_id: str,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -885,13 +1262,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         profile = resolve_profile(session, current_user, profile_id)
         deleted_name = profile.name
         upload_dir = delete_profile(session, current_user, profile, app_settings.uploads_dir)
-        sync_profile_graph(session)
         session.commit()
         shutil.rmtree(upload_dir, ignore_errors=True)
         return {"status": "deleted", "profile_id": profile_id, "profile_name": deleted_name}
 
     @app.get("/dashboard/summary", response_model=DashboardSummary)
-    async def dashboard_summary(
+    def dashboard_summary(
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -953,7 +1329,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/profile/overview", response_model=ProfileOverviewRead)
-    async def get_profile_overview(
+    def get_profile_overview(
         profile_id: str | None = None,
         view: str | None = None,
         current_user: User = Depends(get_current_user),
@@ -961,14 +1337,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app_settings: Settings = Depends(get_app_settings),
     ) -> ProfileOverviewRead:
         profile = resolve_profile(session, current_user, profile_id)
-        if not profile.profile_data:
-            rebuild_profile_overview(session, profile, app_settings)
-            session.commit()
-            session.refresh(profile)
         return ProfileOverviewRead(**profile_overview_payload(profile, current_user, view=view))
 
     @app.patch("/profile/overview", response_model=ProfileOverviewRead)
-    async def update_profile_overview(
+    def update_profile_overview(
         payload: ProfileOverviewUpdateRequest,
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
@@ -985,7 +1357,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return ProfileOverviewRead(**overview)
 
     @app.delete("/profile/overview/manual", response_model=ProfileOverviewRead)
-    async def reset_profile_overrides(
+    def reset_profile_overrides(
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -994,8 +1366,152 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         overview = reset_manual_profile_overrides(session, profile)
         return ProfileOverviewRead(**overview)
 
+    @app.get("/profile/studio/review", response_model=StructuredProfileReviewRead)
+    def get_profile_studio_review(
+        profile_id: str | None = None,
+        view: str | None = None,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> StructuredProfileReviewRead:
+        profile = resolve_profile(session, current_user, profile_id)
+        payload = build_structured_profile_review(
+            session,
+            profile,
+            current_user,
+            view=view,
+            settings=app_settings,
+        )
+        return StructuredProfileReviewRead(**payload)
+
+    @app.post("/profile/studio/rebuild", response_model=StructuredProfileReviewRead)
+    def rebuild_profile_studio_route(
+        profile_id: str | None = None,
+        view: str | None = None,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> StructuredProfileReviewRead:
+        """Explicitly repair derived review data for imported/legacy profiles."""
+        profile = resolve_profile(session, current_user, profile_id)
+        rebuild_profile_overview(session, profile, app_settings)
+        documents = list(
+            session.scalars(select(Document).where(Document.profile_id == profile.id)).all()
+        )
+        for document in documents:
+            if not (document.parse_metadata or {}).get("profile_insights"):
+                refresh_document_profile(
+                    session,
+                    document=document,
+                    profile=profile,
+                    settings=app_settings,
+                )
+            if document_structured_claims_need_sync(session, profile, document):
+                sync_document_structured_profile_claims(session, profile, document, settings=app_settings)
+        session.commit()
+        return StructuredProfileReviewRead(
+            **build_structured_profile_review(
+                session,
+                profile,
+                current_user,
+                view=view,
+                settings=app_settings,
+            )
+        )
+
+    @app.patch("/profile/studio/claims/{claim_id}", response_model=StructuredProfileClaimRead)
+    def update_profile_studio_claim_route(
+        claim_id: str,
+        payload: StructuredProfileClaimUpdateRequest,
+        profile_id: str | None = None,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+    ) -> StructuredProfileClaimRead:
+        profile = resolve_profile(session, current_user, profile_id)
+        claim = ensure_structured_claim_in_profile(session, claim_id, profile)
+        update_structured_profile_claim(
+            session,
+            claim=claim,
+            status=payload.status,
+            section=payload.section,
+            value_json=payload.value_json,
+        )
+        if claim.status in {"accepted", "edited"}:
+            maybe_record_correction_rule(session, profile, claim)
+        session.commit()
+        session.refresh(claim)
+        document = session.get(Document, claim.document_id)
+        return StructuredProfileClaimRead(**serialize_structured_profile_claim(claim, document))
+
+    @app.post("/profile/studio/claims/accept-all")
+    def accept_all_profile_studio_claims_route(
+        profile_id: str | None = None,
+        document_id: str | None = None,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+    ) -> dict[str, Any]:
+        profile = resolve_profile(session, current_user, profile_id)
+        updated = accept_all_structured_profile_claims(
+            session,
+            profile=profile,
+            document_id=document_id,
+        )
+        session.commit()
+        return {"status": "ok", "updated": updated}
+
+    @app.post("/profile/studio/save", response_model=ProfileOverviewRead)
+    def save_profile_studio_route(
+        profile_id: str | None = None,
+        view: str | None = None,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+        app_settings: Settings = Depends(get_app_settings),
+    ) -> ProfileOverviewRead:
+        profile = resolve_profile(session, current_user, profile_id)
+        reviewed_count = session.scalar(
+            select(func.count(StructuredProfileClaim.id)).where(
+                StructuredProfileClaim.profile_id == profile.id,
+                StructuredProfileClaim.status.in_({"accepted", "edited"}),
+            )
+        ) or 0
+        if reviewed_count == 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Accept or edit at least one extracted claim before saving canonical profile memory.",
+            )
+        overview = save_canonical_profile_from_structured_claims(
+            session,
+            profile,
+            current_user,
+            view=view,
+            settings=app_settings,
+        )
+        generate_and_store_resume(session, profile)
+        session.commit()
+        session.refresh(profile)
+        return ProfileOverviewRead(**overview)
+
+    @app.delete("/profile/studio/canonical", response_model=ProfileOverviewRead)
+    def clear_profile_studio_canonical_route(
+        profile_id: str | None = None,
+        view: str | None = None,
+        current_user: User = Depends(get_current_user),
+        session: Session = Depends(get_session_async),
+    ) -> ProfileOverviewRead:
+        profile = resolve_profile(session, current_user, profile_id)
+        clear_canonical_profile(session, profile)
+        profile_data = dict(profile.profile_data or {})
+        profile_data["generated_resume"] = ""
+        profile_data["generated_cv"] = ""
+        profile.profile_data = profile_data
+        session.commit()
+        session.refresh(profile)
+        return ProfileOverviewRead(
+            **profile_overview_payload(profile, current_user, source="auto", view=view)
+        )
+
     @app.post("/documents/upload", response_model=DocumentIngestResponse)
-    async def upload_document(
+    def upload_document(
         file: UploadFile,
         profile_id: str | None = Form(None),
         parser_backend: str | None = Form(None),
@@ -1008,16 +1524,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             parser_choice = validate_resume_parser_choice(app_settings, parser_backend)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return ingest_and_process_uploaded_document(
-            session,
-            upload_file=file,
-            profile=profile,
-            settings=app_settings,
-            parser_choice=parser_choice,
-        )
+        try:
+            result = ingest_and_process_uploaded_document(
+                session,
+                upload_file=file,
+                profile=profile,
+                settings=app_settings,
+                parser_choice=parser_choice,
+            )
+            session.commit()
+            return result
+        except BaseException:
+            session.rollback()
+            raise
 
     @app.post("/documents/upload-batch", response_model=DocumentBatchIngestResponse)
-    async def upload_documents_batch(
+    def upload_documents_batch(
         files: list[UploadFile] = File(...),
         profile_id: str | None = Form(None),
         parser_backend: str | None = Form(None),
@@ -1026,6 +1548,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app_settings: Settings = Depends(get_app_settings),
     ) -> DocumentBatchIngestResponse:
         profile = resolve_profile(session, current_user, profile_id)
+        if len(files) > app_settings.max_batch_files:
+            raise HTTPException(
+                status_code=413,
+                detail=f"A batch may contain at most {app_settings.max_batch_files} files.",
+            )
+        known_total_bytes = sum(
+            int(upload_file.size)
+            for upload_file in files
+            if isinstance(upload_file.size, int) and upload_file.size >= 0
+        )
+        if known_total_bytes > app_settings.max_batch_total_size_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"The batch exceeds the {app_settings.max_batch_total_size_mb} MB "
+                    "aggregate upload limit."
+                ),
+            )
         try:
             parser_choice = validate_resume_parser_choice(app_settings, parser_backend)
         except ValueError as exc:
@@ -1047,6 +1587,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     settings=app_settings,
                     parser_choice=parser_choice,
                 )
+                # Batch semantics are explicitly partial-success. Commit each
+                # completed document so a later parser/model call does not hold
+                # one SQLite writer transaction across the entire batch.
+                session.commit()
             except HTTPException as exc:
                 session.rollback()
                 failures.append(
@@ -1058,10 +1602,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 continue
             except Exception as exc:
                 session.rollback()
+                LOGGER.warning(
+                    "batch_upload_item_failed error_type=%s",
+                    exc.__class__.__name__,
+                )
                 failures.append(
                     DocumentBatchFailureRead(
                         filename=upload_file.filename or "document",
-                        detail=f"{exc.__class__.__name__}: {exc}",
+                        detail="This file could not be processed safely.",
                     )
                 )
                 continue
@@ -1083,7 +1631,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/documents", response_model=list[DocumentRead])
-    async def list_documents(
+    def list_documents(
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -1098,7 +1646,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/documents/{document_id}/reparse", response_model=DocumentReparseResponse)
-    async def reparse_document_route(
+    def reparse_document_route(
         document_id: str,
         profile_id: str | None = None,
         parser_backend: str | None = None,
@@ -1112,13 +1660,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             parser_choice = validate_resume_parser_choice(app_settings, parser_backend)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        auto_profile_sections, warnings = refresh_document_profile(
-            session,
-            document=document,
-            profile=profile,
-            settings=app_settings,
-            parser_backend=parser_choice,
-        )
+        try:
+            auto_profile_sections, warnings = refresh_document_profile(
+                session,
+                document=document,
+                profile=profile,
+                settings=app_settings,
+                parser_backend=parser_choice,
+            )
+            session.commit()
+            session.refresh(document)
+        except DocumentLimitError as exc:
+            session.rollback()
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except BaseException:
+            session.rollback()
+            raise
         return DocumentReparseResponse(
             document=document,
             auto_profile_sections=auto_profile_sections,
@@ -1126,7 +1683,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/documents/{document_id}/parser-comparisons", response_model=ResumeParserComparisonResponse)
-    async def compare_document_parsers(
+    def compare_document_parsers(
         document_id: str,
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
@@ -1144,7 +1701,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.delete("/documents/{document_id}")
-    async def delete_document_route(
+    def delete_document_route(
         document_id: str,
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
@@ -1156,14 +1713,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         filename = document.filename
         storage_path = delete_document_evidence(session, document)
         rollback_profile_after_evidence_delete(session, profile, current_user, settings=app_settings)
-        sync_profile_graph(session)
+        sync_profile_graph(session, profile_id=profile.id)
         generate_and_store_resume(session, profile)
         session.commit()
         cleanup_document_storage(storage_path)
         return {"status": "deleted", "document_id": document_id, "filename": filename}
 
     @app.post("/documents/{document_id}/extract-claims", response_model=ClaimExtractionResponse)
-    async def extract_claims(
+    def extract_claims(
         document_id: str,
         payload: ClaimExtractionRequest,
         profile_id: str | None = None,
@@ -1181,6 +1738,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             focus_areas=payload.focus_areas,
             max_claims=payload.max_claims,
         )
+        session.commit()
 
         return ClaimExtractionResponse(
             document_id=document_id,
@@ -1203,7 +1761,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/documents/{document_id}/claims", response_model=list[ClaimDetailRead])
-    async def list_document_claims(
+    def list_document_claims(
         document_id: str,
         status: str | None = None,
         profile_id: str | None = None,
@@ -1219,7 +1777,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [serialize_claim_detail(session, claim) for claim in claims]
 
     @app.get("/claims/{claim_id}", response_model=ClaimDetailRead)
-    async def get_claim(
+    def get_claim(
         claim_id: str,
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
@@ -1230,7 +1788,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return serialize_claim_detail(session, claim)
 
     @app.post("/claims/{claim_id}/review", response_model=ClaimDetailRead)
-    async def review_claim(
+    def review_claim(
         claim_id: str,
         payload: ReviewClaimRequest,
         profile_id: str | None = None,
@@ -1241,13 +1799,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         claim = ensure_claim_in_profile(session, session.get(Claim, claim_id), profile)
 
         apply_claim_review(session, claim, status=payload.status, note=payload.note)
-        sync_profile_graph(session)
+        sync_profile_graph(session, profile_id=profile.id)
         session.commit()
         session.refresh(claim)
         return serialize_claim_detail(session, claim)
 
     @app.get("/claims", response_model=list[ClaimDetailRead])
-    async def list_claims(
+    def list_claims(
         status: str | None = None,
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
@@ -1266,7 +1824,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [serialize_claim_detail(session, claim) for claim in claims]
 
     @app.get("/profile/claims", response_model=list[ProfileClaimRead])
-    async def list_profile_claims(
+    def list_profile_claims(
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -1283,7 +1841,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [serialize_profile_claim(session, profile_claim) for profile_claim in profile_claims]
 
     @app.get("/profile/graph", response_model=ProfileGraphRead)
-    async def get_profile_graph(
+    def get_profile_graph(
         profile_id: str | None = None,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -1293,14 +1851,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             session.scalars(
                 select(ProfileGraphNode)
                 .where(ProfileGraphNode.profile_id == profile.id)
-                .order_by(ProfileGraphNode.node_type.asc(), ProfileGraphNode.weight.desc())
+                .order_by(
+                    ProfileGraphNode.node_type.asc(),
+                    ProfileGraphNode.weight.desc(),
+                    ProfileGraphNode.node_key.asc(),
+                    ProfileGraphNode.id.asc(),
+                )
             ).all()
         )
         edges = list(
             session.scalars(
                 select(ProfileGraphEdge)
                 .where(ProfileGraphEdge.profile_id == profile.id)
-                .order_by(ProfileGraphEdge.weight.desc(), ProfileGraphEdge.relation_type.asc())
+                .order_by(
+                    ProfileGraphEdge.weight.desc(),
+                    ProfileGraphEdge.relation_type.asc(),
+                    ProfileGraphEdge.source_node_id.asc(),
+                    ProfileGraphEdge.target_node_id.asc(),
+                    ProfileGraphEdge.id.asc(),
+                )
             ).all()
         )
         return ProfileGraphRead(
@@ -1309,7 +1878,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/search", response_model=SearchResponse)
-    async def search(
+    def search(
         payload: SearchRequest,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -1355,7 +1924,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return application
 
     @app.post("/job-applications/start", response_model=JobApplicationRead)
-    async def start_job_application(
+    def start_job_application(
         payload: JobApplicationStartRequest,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -1378,7 +1947,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JobApplicationRead.model_validate(application)
 
     @app.get("/job-applications", response_model=list[JobApplicationRead])
-    async def list_job_applications(
+    def list_job_applications(
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
         app_settings: Settings = Depends(get_app_settings),
@@ -1395,7 +1964,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [JobApplicationRead.model_validate(item) for item in applications]
 
     @app.get("/job-applications/{application_id}/status", response_model=JobApplicationRead)
-    async def get_job_application_status(
+    def get_job_application_status(
         application_id: str,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -1406,7 +1975,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JobApplicationRead.model_validate(application)
 
     @app.post("/job-applications/{application_id}/resume", response_model=JobApplicationRead)
-    async def resume_job_application(
+    def resume_job_application(
         application_id: str,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -1423,7 +1992,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JobApplicationRead.model_validate(application)
 
     @app.post("/job-applications/{application_id}/confirm-submit", response_model=JobApplicationRead)
-    async def confirm_job_application_submit(
+    def confirm_job_application_submit(
         application_id: str,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),
@@ -1440,7 +2009,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JobApplicationRead.model_validate(application)
 
     @app.post("/job-applications/{application_id}/cancel", response_model=JobApplicationRead)
-    async def cancel_job_application(
+    def cancel_job_application(
         application_id: str,
         current_user: User = Depends(get_current_user),
         session: Session = Depends(get_session_async),

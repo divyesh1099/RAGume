@@ -6,7 +6,7 @@
     <title>RAGume · Resume &amp; CV</title>
     <meta name="description" content="Generate and edit your resume and CV from your RAGume profile.">
     <link rel="stylesheet" href="/assets/styles.css">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+    <script defer src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js" integrity="sha512-7eHRwcbYkK4d9g/6tD/mhkf++eoTHwpNM9woBxtPUBWm67zeAfFC+HrdoE2GanKeocly/VxeLvIqwvCdk7qScg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   </head>
   <body data-page="resume">
     <div class="app-shell">
@@ -18,7 +18,7 @@
 
         <div class="sidenav">
           <a class="sidenav-link" href="/">Evidence</a>
-          <a class="sidenav-link is-active" href="/resume">Resume &amp; CV</a>
+          <a class="sidenav-link is-active" href="/resume" aria-current="page">Resume &amp; CV</a>
           <a class="sidenav-link" href="/job">Job Match</a>
           <a class="sidenav-link" href="/job-applier">Job Applier</a>
           <span class="sidenav-sep"></span>
@@ -41,16 +41,18 @@
       <main class="main-content">
         <div class="page-header">
           <h1>Resume &amp; CV</h1>
-          <p>Generate tailored documents from your profile. Edit, sync, and download when ready.</p>
+          <p>Generate tailored documents from your profile. Edit, sync, then print or save as PDF when ready.</p>
         </div>
 
-        <div class="resume-tab-bar" role="tablist">
-          <button class="resume-tab is-active" role="tab" data-tab="resume" id="tab-resume">Resume</button>
-          <button class="resume-tab" role="tab" data-tab="cv" id="tab-cv">CV</button>
+        <div class="resume-tab-bar" role="tablist" aria-label="Document type">
+          <button class="resume-tab is-active" type="button" role="tab" data-tab="resume" id="tab-resume"
+            aria-selected="true" aria-controls="resume-pane" tabindex="0">Resume</button>
+          <button class="resume-tab" type="button" role="tab" data-tab="cv" id="tab-cv"
+            aria-selected="false" aria-controls="cv-pane" tabindex="-1">CV</button>
         </div>
 
         <!-- Resume pane -->
-        <div id="resume-pane">
+        <div id="resume-pane" role="tabpanel" aria-labelledby="tab-resume">
           <article class="surface">
             <div class="surface-header">
               <div>
@@ -67,7 +69,7 @@
               <textarea id="resume-content" rows="28"
                 placeholder="Your generated resume will appear here. Click Generate Resume to create one from your current profile."></textarea>
               <div class="inline-row wrap">
-                <button class="secondary-button" type="button" id="download-resume-button" disabled>Download PDF</button>
+                <button class="secondary-button" type="button" id="download-resume-button" disabled>Print / Save PDF</button>
                 <button class="secondary-button" type="button" id="copy-resume-button" disabled>Copy to Clipboard</button>
               </div>
             </div>
@@ -75,7 +77,7 @@
         </div>
 
         <!-- CV pane (hidden by default) -->
-        <div id="cv-pane" style="display:none">
+        <div id="cv-pane" role="tabpanel" aria-labelledby="tab-cv" hidden>
           <article class="surface">
             <div class="surface-header">
               <div>
@@ -92,7 +94,7 @@
               <textarea id="cv-content" rows="28"
                 placeholder="Your generated CV will appear here. Click Generate CV to create one from your current profile."></textarea>
               <div class="inline-row wrap">
-                <button class="secondary-button" type="button" id="download-cv-button" disabled>Download PDF</button>
+                <button class="secondary-button" type="button" id="download-cv-button" disabled>Print / Save PDF</button>
                 <button class="secondary-button" type="button" id="copy-cv-button" disabled>Copy to Clipboard</button>
               </div>
             </div>
@@ -106,45 +108,21 @@
               <h2>LaTeX export</h2>
             </div>
           </div>
-          <p class="subtle">Paste your profile data into an Overleaf template to get a professionally typeset PDF. Generation from a custom template is coming soon.</p>
+          <p class="subtle">Custom-template LaTeX export is not available yet. Use Print / Save PDF above for a working browser export.</p>
           <div class="inline-row wrap" style="margin-top:4px">
-            <button class="secondary-button" type="button" id="export-overleaf-button" disabled>Export for Overleaf</button>
+            <button class="secondary-button" type="button" id="export-overleaf-button" disabled aria-disabled="true">LaTeX export unavailable</button>
           </div>
         </article>
       </main>
     </div>
 
+    <section class="document-print-view" id="document-print-view" hidden aria-hidden="true">
+      <h1 id="document-print-title">Resume</h1>
+      <pre id="document-print-content"></pre>
+    </section>
+
     <div class="toast-region" id="toast-region" aria-live="polite"></div>
     <script type="module" src="/assets/app.js"></script>
-    <script>
-      // Tab switching — minimal inline JS, no framework dependency
-      document.querySelectorAll('.resume-tab').forEach(btn => {
-        btn.addEventListener('click', () => {
-          document.querySelectorAll('.resume-tab').forEach(b => b.classList.remove('is-active'));
-          btn.classList.add('is-active');
-          const tab = btn.dataset.tab;
-          document.getElementById('resume-pane').style.display = tab === 'resume' ? '' : 'none';
-          document.getElementById('cv-pane').style.display = tab === 'cv' ? '' : 'none';
-        });
-      });
-
-      // Copy to clipboard
-      document.getElementById('copy-resume-button').addEventListener('click', () => {
-        const text = document.getElementById('resume-content').value;
-        if (text) navigator.clipboard.writeText(text).then(() => alert('Copied to clipboard'));
-      });
-
-      document.getElementById('copy-cv-button').addEventListener('click', () => {
-        const text = document.getElementById('cv-content').value;
-        if (text) navigator.clipboard.writeText(text).then(() => alert('Copied to clipboard'));
-      });
-
-      // Enable copy buttons when content is present
-      ['resume-content', 'cv-content'].forEach(id => {
-        const area = document.getElementById(id);
-        const btn = document.getElementById(id === 'resume-content' ? 'copy-resume-button' : 'copy-cv-button');
-        area.addEventListener('input', () => { btn.disabled = !area.value.trim(); });
-      });
-    </script>
+    <script type="module" src="/assets/resume-page.js"></script>
   </body>
 </html>

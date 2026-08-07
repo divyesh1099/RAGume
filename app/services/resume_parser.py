@@ -17,6 +17,7 @@ from app.models import Document
 from app.services.claim_utils import extract_skills
 from app.services.openai_compat import client_available, create_settings_client
 from app.services.pdf_layout import extract_pdf_layout
+from app.services.parsing_limits import parsing_limits_from_settings
 
 EMAIL_PATTERN = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 PHONE_PATTERN = re.compile(r"(?:\+?\d[\d()\s.-]{7,}\d)")
@@ -1518,7 +1519,81 @@ def _gpt_refinement_is_safe(
     if local_score >= 50 and refined_score == 0:
         return False, "GPT formatter returned an empty or unusable profile."
 
+    source_text = "\n".join(
+        str(block.get("text") or "")
+        for blocks in section_blocks.values()
+        for block in blocks
+        if isinstance(block, dict)
+    )
+    source_normalized = _normalize_grounding_value(source_text)
+    source_tokens = set(re.findall(r"[a-z0-9+#.]+", source_normalized))
+    draft_values = {
+        _normalize_grounding_value(value)
+        for value in _iter_grounding_values(draft)
+        if _normalize_grounding_value(value)
+    }
+    unsupported_additions: list[str] = []
+    for value in _iter_grounding_values(refined):
+        normalized = _normalize_grounding_value(value)
+        if not normalized or normalized in draft_values:
+            continue
+        if _grounding_value_supported(normalized, source_normalized, source_tokens):
+            continue
+        unsupported_additions.append(str(value)[:80])
+        if len(unsupported_additions) >= 3:
+            break
+    if unsupported_additions:
+        return False, (
+            "GPT formatter introduced values that are not grounded in source text: "
+            + "; ".join(unsupported_additions)
+            + "."
+        )
+
     return True, None
+
+
+_GROUNDING_STOPWORDS = {
+    "a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with",
+}
+
+
+def _normalize_grounding_value(value: Any) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.@%/-]+", " ", str(value).lower())).strip()
+
+
+def _iter_grounding_values(value: Any) -> Iterable[str]:
+    if isinstance(value, dict):
+        for nested in value.values():
+            yield from _iter_grounding_values(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            yield from _iter_grounding_values(nested)
+    elif isinstance(value, str) and value.strip():
+        yield value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        yield str(value)
+
+
+def _grounding_value_supported(
+    normalized: str,
+    source_normalized: str,
+    source_tokens: set[str],
+) -> bool:
+    if normalized in source_normalized:
+        return True
+    tokens = [
+        token
+        for token in re.findall(r"[a-z0-9+#.]+", normalized)
+        if token not in _GROUNDING_STOPWORDS and len(token) >= 2
+    ]
+    if not tokens:
+        return False
+    numeric_tokens = [token for token in tokens if any(character.isdigit() for character in token)]
+    if numeric_tokens and any(token not in source_tokens for token in numeric_tokens):
+        return False
+    supported = sum(1 for token in tokens if token in source_tokens)
+    required = 1 if len(tokens) == 1 else max(2, int(len(tokens) * 0.8 + 0.999))
+    return supported >= required
 
 
 def parse_resume_document(document: Document, settings: Settings) -> tuple[dict[str, Any], str, list[str], dict[str, Any]]:
@@ -1526,7 +1601,10 @@ def parse_resume_document(document: Document, settings: Settings) -> tuple[dict[
     warnings: list[str] = []
 
     if path.suffix.lower() == ".pdf":
-        layout = extract_pdf_layout(path)
+        layout = extract_pdf_layout(
+            path,
+            limits=parsing_limits_from_settings(settings),
+        )
         sections = _detect_sections_from_layout(layout)
     else:
         layout = {

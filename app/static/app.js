@@ -2,6 +2,7 @@ const page = document.body.dataset.page || "evidence";
 
 const state = {
   user: null,
+  capabilities: null,
   profiles: [],
   selectedProfileId: window.localStorage.getItem("resume_workspace_profile_id") || null,
   profileView: window.localStorage.getItem("resume_workspace_profile_view") || null,
@@ -24,6 +25,8 @@ const state = {
   lastWarnings: [],
   jdText: window.localStorage.getItem("resume_workspace_jd") || "",
   jdExtractedJobTitle: null,
+  researchRequestId: 0,
+  researchAbortController: null,
   jobApplierApplication: null,
   jobApplierPollTimer: null,
   jobApplierHistory: [],
@@ -251,6 +254,60 @@ function showToast(message, type = "info") {
   window.setTimeout(() => toast.remove(), 3600);
 }
 
+const workspaceStorageKeys = [
+  "resume_workspace_profile_id",
+  "resume_workspace_profile_view",
+  "resume_workspace_parser_backend",
+  "resume_workspace_jd",
+];
+
+let unauthorizedRedirectStarted = false;
+
+function clearSensitiveClientState() {
+  for (const key of workspaceStorageKeys) {
+    window.localStorage.removeItem(key);
+  }
+
+  state.user = null;
+  state.profiles = [];
+  state.selectedProfileId = null;
+  state.profileView = null;
+  state.selectedParserBackend = null;
+  state.managedProfileId = null;
+  state.profileOverview = null;
+  state.documents = [];
+  state.selectedDocumentId = null;
+  state.claims = [];
+  state.approvedClaims = [];
+  state.profileGraph = { nodes: [], edges: [] };
+  state.retrievedChunks = [];
+  state.jdText = "";
+  state.jdExtractedJobTitle = null;
+  state.jobApplierApplication = null;
+  state.jobApplierHistory = [];
+
+  for (const id of ["jd-input", "jd-company-input", "resume-content", "cv-content", "job-applier-url-input"]) {
+    const field = document.getElementById(id);
+    if (field && "value" in field) field.value = "";
+  }
+
+  if (state.jobApplierPollTimer) {
+    window.clearInterval(state.jobApplierPollTimer);
+    state.jobApplierPollTimer = null;
+  }
+  invalidateResearchRequest();
+  resetResearchResults({ hidePanel: true });
+}
+
+function handleUnauthorizedResponse() {
+  clearSensitiveClientState();
+  if (page === "login" || page === "register" || unauthorizedRedirectStarted) {
+    return;
+  }
+  unauthorizedRedirectStarted = true;
+  redirectToLogin();
+}
+
 async function apiFetch(url, options = {}) {
   const config = {
     ...options,
@@ -266,6 +323,9 @@ async function apiFetch(url, options = {}) {
   const rawBody = await response.text();
 
   if (!response.ok) {
+    if (response.status === 401) {
+      handleUnauthorizedResponse();
+    }
     let message = `Request failed with status ${response.status}`;
     if (rawBody) {
       if (contentType.includes("application/json")) {
@@ -771,7 +831,7 @@ function benchmarkFieldMetricCard(metric) {
     <article class="detail-card benchmark-field-card">
       <div class="meta-row">
         <strong>${escapeHtml(metric.label)}</strong>
-        <span class="chip ${benchmarkStatusChipClass((metric.average_score || 0) >= 0.95 ? "match" : (metric.average_score || 0) >= 0.75 ? "close" : "miss")}">${benchmarkPercent(metric.average_score)}</span>
+        <span class="chip ${benchmarkStatusChipClass((metric.average_score || 0) >= 0.95 ? "match" : (metric.average_score || 0) >= 0.75 ? "close" : "miss")}">${escapeHtml(benchmarkPercent(metric.average_score))}</span>
       </div>
       <div class="detail-line">Scored cases: ${escapeHtml(String(metric.scored_cases || 0))}</div>
       <div class="detail-line">Matches: ${escapeHtml(String(metric.match_cases || 0))} · Close: ${escapeHtml(String(metric.close_cases || 0))} · Misses: ${escapeHtml(String(metric.miss_cases || 0))}</div>
@@ -792,7 +852,7 @@ function benchmarkFieldScoreCard(fieldScore) {
       <div class="meta-row">
         <strong>${escapeHtml(fieldScore.label)}</strong>
         <span class="chip ${benchmarkStatusChipClass(fieldScore.status)}">${escapeHtml(String(fieldScore.status || "not_scored").replaceAll("_", " ").toUpperCase())}</span>
-        <span class="meta-text">${benchmarkPercent(fieldScore.score)}</span>
+        <span class="meta-text">${escapeHtml(benchmarkPercent(fieldScore.score))}</span>
       </div>
       <div class="detail-line">Gold ${escapeHtml(String(fieldScore.gold_count || 0))} · Extracted ${escapeHtml(String(fieldScore.extracted_count || 0))} · Matched ${escapeHtml(String(fieldScore.matched_count || 0))}</div>
       <div class="stack-list compact-stack">
@@ -938,7 +998,7 @@ function renderBenchmarkReport() {
             <div class="meta-row">
               <strong>${escapeHtml(item.filename)}</strong>
               <span class="chip">${escapeHtml(item.category)}</span>
-              <span class="chip ${benchmarkStatusChipClass(item.status === "error" ? "error" : (item.overall_score || 0) >= 0.95 ? "match" : (item.overall_score || 0) >= 0.75 ? "close" : "miss")}">${item.status === "error" ? "ERROR" : benchmarkPercent(item.overall_score)}</span>
+              <span class="chip ${benchmarkStatusChipClass(item.status === "error" ? "error" : (item.overall_score || 0) >= 0.95 ? "match" : (item.overall_score || 0) >= 0.75 ? "close" : "miss")}">${item.status === "error" ? "ERROR" : escapeHtml(benchmarkPercent(item.overall_score))}</span>
             </div>
             <div class="meta-text">${escapeHtml(item.resume_id)} · ${escapeHtml(item.parser_backend || "auto")} · ${escapeHtml(item.extraction_mode || "unknown mode")}</div>
           </summary>
@@ -1107,6 +1167,7 @@ function renderParserComparison() {
 }
 
 const PCARD_COLORS = ["#dceefb", "#e8f5ec", "#fef6e6", "#fce8e7", "#ede8fb", "#fef0e6"];
+let createProfileModalTrigger = null;
 
 function renderProfileSelector() {
   if (!elements.profileSelectorGrid) {
@@ -1117,11 +1178,11 @@ function renderProfileSelector() {
 
   const addCard = `
     <div class="pcard-wrap">
-      <div class="pcard pcard-add" id="pcard-add-btn">
+      <button class="pcard pcard-add" type="button" id="pcard-add-btn" aria-label="Create a new profile">
         <div class="pcard-face pcard-face-add">
-          <span class="pcard-plus">+</span>
+          <span class="pcard-plus" aria-hidden="true">+</span>
         </div>
-      </div>
+      </button>
       <div class="pcard-name pcard-name-muted">New Profile</div>
     </div>`;
 
@@ -1138,25 +1199,29 @@ function renderProfileSelector() {
     const isActive = profile.id === state.selectedProfileId;
     const bg = PCARD_COLORS[profile.name.charCodeAt(0) % PCARD_COLORS.length];
     const canDelete = state.profiles.length > 1;
+    const safeProfileId = escapeHtml(profile.id);
     return `
-      <div class="pcard-wrap" data-pcard-wrap="${profile.id}">
-        <div class="pcard${isActive ? " pcard-is-active" : ""}" data-open-profile="${profile.id}">
-          <div class="pcard-face" style="background:${bg}">
+      <div class="pcard-wrap" data-pcard-wrap="${safeProfileId}">
+        <button class="pcard${isActive ? " pcard-is-active" : ""}" type="button" data-open-profile="${safeProfileId}"
+          aria-label="Open ${escapeHtml(profile.name)} profile"${isActive ? ' aria-current="true"' : ""}>
+          <div class="pcard-face" style="background:${escapeHtml(bg)}">
             <span class="pcard-initial">${escapeHtml(initial)}</span>
-            ${isActive ? '<span class="pcard-active-badge">Active</span>' : ""}
+            ${isActive ? '<span class="pcard-active-badge" aria-label="Current profile" title="Current profile"></span>' : ""}
           </div>
+        </button>
+        <button class="pcard-dots" type="button" data-pcard-menu="${safeProfileId}"
+          aria-label="Options for ${escapeHtml(profile.name)}" aria-haspopup="menu" aria-expanded="false"
+          aria-controls="pdrop-${safeProfileId}">···</button>
+        <div class="pcard-dropdown" id="pdrop-${safeProfileId}" hidden role="menu">
+          <button class="pcard-menu-item" type="button" role="menuitem" data-edit-profile="${safeProfileId}">Edit name</button>
+          <button class="pcard-menu-item pcard-menu-danger" type="button" role="menuitem" data-delete-profile="${safeProfileId}"${canDelete ? "" : " disabled"}>Delete</button>
         </div>
-        <button class="pcard-dots" data-pcard-menu="${profile.id}" aria-label="Options" aria-haspopup="true">···</button>
-        <div class="pcard-dropdown" id="pdrop-${profile.id}" hidden role="menu">
-          <button class="pcard-menu-item" data-edit-profile="${profile.id}">Edit name</button>
-          <button class="pcard-menu-item pcard-menu-danger" data-delete-profile="${profile.id}"${canDelete ? "" : " disabled"}>Delete</button>
-        </div>
-        <div class="pcard-name${isActive ? "" : " pcard-name-muted"}" data-open-profile="${profile.id}">${escapeHtml(profile.name)}</div>
-        <div class="pcard-edit-wrap" id="pedit-${profile.id}" style="display:none">
+        <div class="pcard-name${isActive ? "" : " pcard-name-muted"}">${escapeHtml(profile.name)}</div>
+        <div class="pcard-edit-wrap" id="pedit-${safeProfileId}" style="display:none">
           <input class="pcard-edit-input" type="text" value="${escapeHtml(profile.name)}" maxlength="120" aria-label="Profile name">
           <div class="pcard-edit-actions">
-            <button class="primary-button" data-save-profile="${profile.id}">Save</button>
-            <button class="secondary-button" data-cancel-edit="${profile.id}">Cancel</button>
+            <button class="primary-button" type="button" data-save-profile="${safeProfileId}">Save</button>
+            <button class="secondary-button" type="button" data-cancel-edit="${safeProfileId}">Cancel</button>
           </div>
         </div>
       </div>`;
@@ -1175,8 +1240,39 @@ function renderProfileSelector() {
       e.stopPropagation();
       const drop = document.getElementById(`pdrop-${btn.dataset.pcardMenu}`);
       const wasHidden = drop.hidden;
-      for (const d of document.querySelectorAll(".pcard-dropdown")) d.hidden = true;
+      _closePcardDropdowns();
       drop.hidden = !wasHidden;
+      btn.setAttribute("aria-expanded", String(wasHidden));
+    });
+    btn.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowDown") return;
+      event.preventDefault();
+      if (btn.getAttribute("aria-expanded") !== "true") btn.click();
+      document.getElementById(`pdrop-${btn.dataset.pcardMenu}`)?.querySelector("[role='menuitem']:not(:disabled)")?.focus();
+    });
+  }
+
+  for (const menu of elements.profileSelectorGrid.querySelectorAll("[role='menu']")) {
+    menu.addEventListener("keydown", (event) => {
+      const items = Array.from(menu.querySelectorAll("[role='menuitem']:not(:disabled)"));
+      if (!items.length) return;
+      const currentIndex = items.indexOf(document.activeElement);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        _closePcardDropdowns();
+        elements.profileSelectorGrid.querySelector(`[aria-controls="${menu.id}"]`)?.focus();
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const nextIndex = event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? items.length - 1
+          : currentIndex < 0
+            ? event.key === "ArrowDown" ? 0 : items.length - 1
+            : (currentIndex + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+      items[nextIndex].focus();
     });
   }
 
@@ -1185,7 +1281,7 @@ function renderProfileSelector() {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = btn.dataset.editProfile;
-      document.getElementById(`pdrop-${id}`).hidden = true;
+      _closePcardDropdowns();
       const editWrap = document.getElementById(`pedit-${id}`);
       editWrap.style.display = "flex";
       editWrap.querySelector(".pcard-edit-input")?.select();
@@ -1242,7 +1338,7 @@ function renderProfileSelector() {
   for (const btn of elements.profileSelectorGrid.querySelectorAll("[data-delete-profile]")) {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
-      document.getElementById(`pdrop-${btn.dataset.deleteProfile}`).hidden = true;
+      _closePcardDropdowns();
       state.managedProfileId = btn.dataset.deleteProfile;
       await deleteManagedProfile();
     });
@@ -1264,12 +1360,17 @@ function renderProfileSelector() {
 
 function _closePcardDropdowns() {
   for (const d of document.querySelectorAll(".pcard-dropdown")) d.hidden = true;
+  for (const button of document.querySelectorAll("[data-pcard-menu]")) {
+    button.setAttribute("aria-expanded", "false");
+  }
 }
 
-function showCreateProfileModal() {
+function showCreateProfileModal(event) {
   const modal = document.getElementById("create-profile-modal");
   if (modal) {
+    createProfileModalTrigger = event?.currentTarget || document.activeElement || null;
     modal.hidden = false;
+    document.body.classList.add("modal-open");
     document.getElementById("profile-name-input")?.focus();
   }
 }
@@ -1278,7 +1379,33 @@ function hideCreateProfileModal() {
   const modal = document.getElementById("create-profile-modal");
   if (modal) {
     modal.hidden = true;
+    document.body.classList.remove("modal-open");
     if (elements.profileNameInput) elements.profileNameInput.value = "";
+    createProfileModalTrigger?.focus?.();
+    createProfileModalTrigger = null;
+  }
+}
+
+function handleCreateProfileModalKeydown(event) {
+  const modal = document.getElementById("create-profile-modal");
+  if (!modal || modal.hidden) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    hideCreateProfileModal();
+    return;
+  }
+  if (event.key !== "Tab") return;
+
+  const focusable = Array.from(modal.querySelectorAll("button:not(:disabled), input:not(:disabled)"));
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
   }
 }
 
@@ -1654,7 +1781,7 @@ function renderDocuments() {
       const metaLine = `${parserBackend?.label || document.parse_metadata?.profile_parser_backend || "Parser"} · ${parseUnit}`;
 
       return `
-        <article class="document-card${document.id === state.selectedDocumentId ? " is-active" : ""}" data-document-id="${document.id}">
+        <article class="document-card${document.id === state.selectedDocumentId ? " is-active" : ""}" data-document-id="${escapeHtml(document.id)}">
           <div class="document-title">${escapeHtml(document.filename)}</div>
           <div class="meta-text">${escapeHtml(metaLine)}</div>
           <div class="meta-row">
@@ -1710,7 +1837,7 @@ function renderClaims() {
         .map(
           (chunk) => `
             <details>
-              <summary>Evidence chunk ${escapeHtml(chunk.chunk_id.slice(0, 8))} · chars ${chunk.start_char}-${chunk.end_char}</summary>
+              <summary>Evidence chunk ${escapeHtml(chunk.chunk_id.slice(0, 8))} · chars ${escapeHtml(String(chunk.start_char))}-${escapeHtml(String(chunk.end_char))}</summary>
               <div class="evidence-chunk">${escapeHtml(chunk.text)}</div>
             </details>
           `
@@ -1721,12 +1848,12 @@ function renderClaims() {
         <article class="claim-card">
           <div class="meta-row">
             <span class="chip">${escapeHtml(claim.category)}</span>
-            <span class="meta-text">${confidencePercent(claim.confidence)}% confidence</span>
+            <span class="meta-text">${escapeHtml(confidencePercent(claim.confidence))}% confidence</span>
             ${assessmentChip(assessment)}
           </div>
           <div class="claim-text">${escapeHtml(claim.text)}</div>
           <div class="confidence-track" aria-hidden="true">
-            <span style="width: ${confidencePercent(claim.confidence)}%"></span>
+            <span style="width: ${escapeHtml(confidencePercent(claim.confidence))}%"></span>
           </div>
           <div class="meta-row">
             <span class="meta-text">Risk: ${escapeHtml(assessment.overclaim_risk || "unknown")}</span>
@@ -1738,8 +1865,8 @@ function renderClaims() {
           </div>
           ${claim.rationale ? `<div class="subtle">${escapeHtml(claim.rationale)}</div>` : ""}
           <div class="claim-actions">
-            <button class="primary-button" type="button" data-review="approved" data-claim-id="${claim.id}">Approve</button>
-            <button class="secondary-button danger-button" type="button" data-review="rejected" data-claim-id="${claim.id}">Reject</button>
+            <button class="primary-button" type="button" data-review="approved" data-claim-id="${escapeHtml(claim.id)}">Approve</button>
+            <button class="secondary-button danger-button" type="button" data-review="rejected" data-claim-id="${escapeHtml(claim.id)}">Reject</button>
           </div>
           ${supportingChunks || '<div class="empty-inline">No supporting chunks attached yet.</div>'}
         </article>
@@ -1769,7 +1896,7 @@ function renderApprovedClaims() {
         <article class="approved-card">
           <div class="meta-row">
             <span class="chip">${escapeHtml(claim.category)}</span>
-            <span class="meta-text">${confidencePercent(claim.confidence)}% confidence</span>
+            <span class="meta-text">${escapeHtml(confidencePercent(claim.confidence))}% confidence</span>
             ${assessmentChip(claim.evidence_assessment || {})}
           </div>
           <div class="approved-text">${escapeHtml(claim.text)}</div>
@@ -1778,7 +1905,7 @@ function renderApprovedClaims() {
           </div>
           <div class="meta-row">
             <span class="meta-text">${escapeHtml(sourceName)}</span>
-            <span class="meta-text">${evidenceCount} evidence chunk${evidenceCount === 1 ? "" : "s"}</span>
+            <span class="meta-text">${escapeHtml(evidenceCount)} evidence chunk${evidenceCount === 1 ? "" : "s"}</span>
           </div>
         </article>
       `;
@@ -1805,13 +1932,13 @@ function renderContext() {
       (chunk) => `
         <article class="context-card">
           <div class="meta-row">
-            <span class="chip">Score ${chunk.score.toFixed(2)}</span>
+            <span class="chip">Score ${escapeHtml(chunk.score.toFixed(2))}</span>
             <span class="meta-text">${escapeHtml(chunk.filename)}</span>
           </div>
           <div class="meta-row">
-            <span class="chip">Lexical ${Number(chunk.score_components?.lexical || 0).toFixed(2)}</span>
-            <span class="chip">Semantic ${Number(chunk.score_components?.semantic || 0).toFixed(2)}</span>
-            <span class="chip">Structural ${Number(chunk.score_components?.structural || 0).toFixed(2)}</span>
+            <span class="chip">Lexical ${escapeHtml(Number(chunk.score_components?.lexical || 0).toFixed(2))}</span>
+            <span class="chip">Semantic ${escapeHtml(Number(chunk.score_components?.semantic || 0).toFixed(2))}</span>
+            <span class="chip">Structural ${escapeHtml(Number(chunk.score_components?.structural || 0).toFixed(2))}</span>
           </div>
           <div class="evidence-chunk">${escapeHtml(chunk.text)}</div>
         </article>
@@ -2006,7 +2133,7 @@ function analyzeJobDescription() {
               <article class="match-card">
                 <div class="meta-row">
                   <div class="match-title">${escapeHtml(item.text)}</div>
-                  <span class="chip">Match ${score}</span>
+                  <span class="chip">Match ${escapeHtml(score)}</span>
                 </div>
                 <div class="tag-row">
                   ${(item.skills || []).map((skill) => `<span class="tag">${escapeHtml(skill)}</span>`).join("")}
@@ -2141,6 +2268,32 @@ async function loadProfileOverview() {
   renderProfileOverviewSnapshot();
   renderProfileViewControl();
   renderProfileEditor();
+}
+
+function applyCapabilityVisibility() {
+  if (!state.capabilities) return;
+  const benchmarksEnabled = state.capabilities.benchmarks !== false;
+  const jobApplierEnabled = state.capabilities.job_applier !== false;
+
+  for (const link of document.querySelectorAll(".sidenav-dev")) {
+    link.hidden = !benchmarksEnabled;
+  }
+  for (const separator of document.querySelectorAll(".sidenav-sep")) {
+    separator.hidden = !benchmarksEnabled;
+  }
+  for (const link of document.querySelectorAll('a[href="/job-applier"]')) {
+    link.hidden = !jobApplierEnabled;
+  }
+}
+
+async function loadCapabilities() {
+  try {
+    const payload = await apiFetch("/capabilities");
+    state.capabilities = payload && typeof payload === "object" ? payload : null;
+    applyCapabilityVisibility();
+  } catch {
+    // Navigation remains usable if the optional capability probe fails.
+  }
 }
 
 async function loadAuthSession() {
@@ -2298,12 +2451,17 @@ async function refreshBenchmarksPage() {
 
 async function logout() {
   try {
+    setLoading(elements.logoutButton, true, "Signing out...");
     await apiFetch("/auth/logout", { method: "POST" });
-  } catch {
-    // Ignore logout errors and continue redirecting.
+    clearSensitiveClientState();
+    window.location.href = "/login";
+  } catch (error) {
+    if (error.status !== 401) {
+      showToast(error.message || "Could not sign out. Please try again.", "error");
+    }
+  } finally {
+    setLoading(elements.logoutButton, false, "Sign Out");
   }
-  rememberSelectedProfile(null);
-  window.location.href = "/login";
 }
 
 async function handleLogin(event) {
@@ -2488,14 +2646,14 @@ async function uploadEvidence(event) {
     await refreshEvidencePage();
     if (elements.uploadStatus) {
       const detected = response.auto_profile_sections?.length
-        ? `Updated ${response.auto_profile_sections.map(formatSectionLabel).join(", ")}.`
+        ? `Extraction refreshed for ${response.auto_profile_sections.map(formatSectionLabel).join(", ")}.`
         : uploads.length
           ? "Upload completed, but only light profile signals were found."
           : "No files were ingested.";
       const failureText = failures.length
         ? ` ${failures.length} file${failures.length === 1 ? "" : "s"} could not be processed.`
         : "";
-      elements.uploadStatus.textContent = `${detected}${failureText} The current profile was refreshed automatically.`;
+      elements.uploadStatus.textContent = `${detected}${failureText} Review pending claims in Profile Studio before approving them as profile evidence.`;
     }
     const warningCopy = response.warnings?.length ? ` ${response.warnings.join(" ")}` : "";
     if (!uploads.length && failures.length) {
@@ -2511,7 +2669,7 @@ async function uploadEvidence(event) {
       showToast(`${successCopy} ${failures.length} failed, starting with ${firstFailure.filename}: ${firstFailure.detail}.${warningCopy}`, "error");
     } else {
       _uploadSuccess = true;
-      showToast(`${successCopy} The profile was updated automatically.${warningCopy}`);
+      showToast(`${successCopy} Extraction refreshed; review pending claims in Profile Studio.${warningCopy}`);
     }
   } catch (error) {
     showToast(error.message, "error");
@@ -2626,9 +2784,9 @@ async function reparseSelectedDocument() {
     await refreshEvidencePage();
     if (elements.uploadStatus) {
       const detected = response.auto_profile_sections?.length
-        ? `Updated ${response.auto_profile_sections.map(formatSectionLabel).join(", ")}.`
+        ? `Extraction refreshed for ${response.auto_profile_sections.map(formatSectionLabel).join(", ")}.`
         : "Parser completed, but only light profile signals were found.";
-      elements.uploadStatus.textContent = `${detected} The current profile was refreshed automatically.`;
+      elements.uploadStatus.textContent = `${detected} Review pending claims in Profile Studio before approving them as profile evidence.`;
     }
     _reparseSuccess = true;
     showToast(`Re-ran the parser for ${response.document.filename}.`);
@@ -2688,9 +2846,9 @@ async function uploadJobDescriptionFile() {
         : paragraphCount
           ? `${paragraphCount} paragraphs`
           : parser;
-      elements.jdSourceMeta.textContent = `Loaded ${response.filename} using ${parser}${unit !== parser ? ` · ${unit}` : ""}.`;
+      elements.jdSourceMeta.textContent = `Loaded ${response.filename} using ${parser}${unit !== parser ? ` · ${unit}` : ""}. Company extraction and live web research have not run; start either explicitly below.`;
     }
-    autoProcessJD();
+    analyzeJobDescription();
     showToast(`Loaded job description from ${response.filename}.`);
   } catch (error) {
     showToast(error.message, "error");
@@ -2699,12 +2857,24 @@ async function uploadJobDescriptionFile() {
   }
 }
 
-async function extractCompanyFromJD({ autoResearch = false } = {}) {
+function invalidateResearchRequest() {
+  state.researchRequestId += 1;
+  if (state.researchAbortController) {
+    state.researchAbortController.abort();
+    state.researchAbortController = null;
+  }
+  setLoading(elements.jdResearchButton, false, "Research company & role");
+}
+
+async function extractCompanyFromJD() {
   const jdText = elements.jdInput?.value?.trim();
   if (!jdText) {
-    if (!autoResearch) showToast("Paste a job description first.", "error");
+    showToast("Paste a job description first.", "error");
     return;
   }
+  state.jdExtractedJobTitle = null;
+  invalidateResearchRequest();
+  resetResearchResults({ hidePanel: true });
   try {
     setLoading(elements.jdExtractCompanyButton, true, "Extracting...");
     const result = await apiFetch("/job-description/extract-company", {
@@ -2715,24 +2885,20 @@ async function extractCompanyFromJD({ autoResearch = false } = {}) {
     if (result.company_name) {
       if (elements.jdCompanyInput) elements.jdCompanyInput.value = result.company_name;
       state.jdExtractedJobTitle = result.job_title || null;
-      if (!autoResearch) showToast(`Extracted: ${result.company_name}${result.job_title ? ` · ${result.job_title}` : ""}`);
-      if (autoResearch) await researchCompanyAndJob();
-    } else if (!autoResearch) {
+      showToast(`Extracted: ${result.company_name}${result.job_title ? ` · ${result.job_title}` : ""}`);
+    } else {
       showToast("Could not extract company name — type it manually.", "error");
     }
   } catch (error) {
-    if (!autoResearch) showToast(error.message, "error");
+    if (error.status !== 401) showToast(error.message, "error");
   } finally {
-    setLoading(elements.jdExtractCompanyButton, false, "↺ Re-extract company");
+    setLoading(elements.jdExtractCompanyButton, false, "Extract company with AI");
   }
 }
 
-async function autoProcessJD() {
-  analyzeJobDescription();
-  await extractCompanyFromJD({ autoResearch: true });
-}
-
 async function researchCompanyAndJob() {
+  invalidateResearchRequest();
+  const requestId = state.researchRequestId;
   const companyName = elements.jdCompanyInput?.value?.trim();
   if (!companyName) {
     showToast("Enter a company name first.", "error");
@@ -2740,100 +2906,244 @@ async function researchCompanyAndJob() {
   }
   const jdText = elements.jdInput?.value?.trim() || "";
   const jobTitle = state.jdExtractedJobTitle || "";
+  const controller = new AbortController();
+  state.researchAbortController = controller;
 
   try {
     setLoading(elements.jdResearchButton, true, "Researching...");
+    resetResearchResults();
     if (elements.jdResearchPanel) elements.jdResearchPanel.hidden = false;
     if (elements.jdResearchStatus) elements.jdResearchStatus.textContent = "Searching the web for company and job data…";
     if (elements.jdResearchHeading) elements.jdResearchHeading.textContent = `Researching ${companyName}`;
 
-    const result = await apiFetch("/job-description/research", {
+    const result = await apiFetch(withProfileQuery("/job-description/research"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ company_name: companyName, job_title: jobTitle, jd_text: jdText }),
+      signal: controller.signal,
     });
 
+    if (requestId !== state.researchRequestId) {
+      return;
+    }
     renderResearchResults(result);
   } catch (error) {
+    if (requestId !== state.researchRequestId || error.name === "AbortError") {
+      return;
+    }
     if (elements.jdResearchStatus) elements.jdResearchStatus.textContent = `Research failed: ${error.message}`;
     showToast(error.message, "error");
   } finally {
-    setLoading(elements.jdResearchButton, false, "Research Company");
+    if (requestId === state.researchRequestId) {
+      state.researchAbortController = null;
+      setLoading(elements.jdResearchButton, false, "Research company & role");
+    }
+  }
+}
+
+function normalizeResearchHttpUrl(value) {
+  if (typeof value !== "string" || !value.trim()) {
+    return null;
+  }
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function appendResearchChip(container, label, tone = "") {
+  if (!container) {
+    return;
+  }
+  const chip = document.createElement("span");
+  chip.className = `chip${tone ? ` ${tone}` : ""}`;
+  chip.textContent = String(label);
+  container.appendChild(chip);
+}
+
+function appendResearchLine(container, label, value, linkUrl = null) {
+  if (!container || value === null || value === undefined || value === "") {
+    return;
+  }
+
+  const line = document.createElement("div");
+  line.className = "research-line";
+
+  const labelElement = document.createElement("span");
+  labelElement.className = "research-line-label";
+  labelElement.textContent = String(label);
+
+  const valueElement = document.createElement("span");
+  valueElement.className = "research-line-value";
+  const safeUrl = normalizeResearchHttpUrl(linkUrl);
+  if (safeUrl) {
+    const anchor = document.createElement("a");
+    anchor.className = "research-link";
+    anchor.href = safeUrl;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    anchor.textContent = String(value);
+    valueElement.appendChild(anchor);
+  } else {
+    valueElement.textContent = String(value);
+  }
+
+  line.appendChild(labelElement);
+  line.appendChild(valueElement);
+  container.appendChild(line);
+}
+
+function appendSalaryFigure(container, label, value) {
+  if (!container) {
+    return;
+  }
+  const figure = document.createElement("div");
+  figure.className = "salary-figure";
+
+  const figureLabel = document.createElement("div");
+  figureLabel.className = "salary-figure-label";
+  figureLabel.textContent = label;
+
+  const figureValue = document.createElement("div");
+  figureValue.className = "salary-figure-value";
+  figureValue.textContent = value;
+
+  figure.appendChild(figureLabel);
+  figure.appendChild(figureValue);
+  container.appendChild(figure);
+}
+
+function appendSalarySeparator(container) {
+  if (!container) {
+    return;
+  }
+  const separator = document.createElement("div");
+  separator.className = "salary-separator";
+  separator.textContent = "–";
+  container.appendChild(separator);
+}
+
+function resetResearchResults({ hidePanel = false } = {}) {
+  if (hidePanel && elements.jdResearchPanel) {
+    elements.jdResearchPanel.hidden = true;
+  }
+  if (elements.jdResearchStatus) {
+    elements.jdResearchStatus.textContent = "";
+  }
+  if (elements.jdResearchHeading) {
+    elements.jdResearchHeading.textContent = "Company & Job Research";
+  }
+  if (elements.jdResearchSourceChip) {
+    elements.jdResearchSourceChip.hidden = true;
+    elements.jdResearchSourceChip.className = "chip";
+    elements.jdResearchSourceChip.textContent = "";
+  }
+  if (elements.jdCompanyCard) {
+    elements.jdCompanyCard.hidden = true;
+  }
+  if (elements.jdCompanyNameDisplay) {
+    elements.jdCompanyNameDisplay.textContent = "Company";
+  }
+  if (elements.jdJobCard) {
+    elements.jdJobCard.hidden = true;
+  }
+  if (elements.jdSalaryCard) {
+    elements.jdSalaryCard.hidden = true;
+  }
+
+  for (const container of [
+    elements.jdCompanyBadges,
+    elements.jdCompanyDetails,
+    elements.jdJobBadges,
+    elements.jdJobDetails,
+    elements.jdSalaryBadges,
+    elements.jdSalaryRange,
+    elements.jdSalaryDetails,
+  ]) {
+    container?.replaceChildren();
   }
 }
 
 function renderResearchResults(data) {
-  if (data.error && !data.company?.full_name) {
-    if (elements.jdResearchStatus) elements.jdResearchStatus.textContent = data.error;
+  resetResearchResults();
+  const result = data && typeof data === "object" ? data : {};
+  if (result.error && !result.company?.full_name) {
+    if (elements.jdResearchStatus) elements.jdResearchStatus.textContent = String(result.error);
     return;
   }
 
   if (elements.jdResearchStatus) elements.jdResearchStatus.textContent = "";
 
   if (elements.jdResearchSourceChip) {
-    const isWeb = data._web_search;
+    const isWeb = Boolean(result._web_search);
     elements.jdResearchSourceChip.textContent = isWeb ? "Live web search" : "Training data";
     elements.jdResearchSourceChip.className = `chip${isWeb ? " success" : ""}`;
     elements.jdResearchSourceChip.hidden = false;
   }
 
-  const co = data.company || {};
+  const co = result.company && typeof result.company === "object" ? result.company : {};
   if (co.full_name && elements.jdCompanyCard) {
     elements.jdCompanyCard.hidden = false;
-    if (elements.jdCompanyNameDisplay) elements.jdCompanyNameDisplay.textContent = co.full_name;
+    if (elements.jdCompanyNameDisplay) elements.jdCompanyNameDisplay.textContent = String(co.full_name);
     if (elements.jdCompanyBadges) {
-      const badges = [];
-      if (co.is_real != null) badges.push(`<span class="chip ${co.is_real ? "success" : "danger"}">${co.is_real ? "Verified real" : "Unverified"}</span>`);
-      if (co.is_reliable != null) badges.push(`<span class="chip ${co.is_reliable ? "success" : "danger"}">${co.is_reliable ? "Reliable" : "Questionable"}</span>`);
-      elements.jdCompanyBadges.innerHTML = badges.join(" ");
+      if (typeof co.is_real === "boolean") {
+        appendResearchChip(elements.jdCompanyBadges, co.is_real ? "Verified real" : "Unverified", co.is_real ? "success" : "danger");
+      }
+      if (typeof co.is_reliable === "boolean") {
+        appendResearchChip(elements.jdCompanyBadges, co.is_reliable ? "Reliable" : "Questionable", co.is_reliable ? "success" : "danger");
+      }
     }
     if (elements.jdCompanyDetails) {
-      const lines = [];
-      if (co.industry) lines.push({ label: "Industry", value: co.industry });
-      if (co.size) lines.push({ label: "Size", value: co.size });
-      if (co.founded) lines.push({ label: "Founded", value: co.founded });
-      if (co.headquarters) lines.push({ label: "HQ", value: co.headquarters });
-      if (co.website) lines.push({ label: "Website", value: co.website, url: co.website });
-      if (co.reliability_notes) lines.push({ label: "Notes", value: co.reliability_notes });
-      elements.jdCompanyDetails.innerHTML = lines.map(l =>
-        `<div class="research-line"><span class="research-line-label">${l.label}</span><span class="research-line-value">${l.url ? `<a class="research-link" href="${l.url}" target="_blank" rel="noopener">${l.value}</a>` : l.value}</span></div>`
-      ).join("");
+      appendResearchLine(elements.jdCompanyDetails, "Industry", co.industry);
+      appendResearchLine(elements.jdCompanyDetails, "Size", co.size);
+      appendResearchLine(elements.jdCompanyDetails, "Founded", co.founded);
+      appendResearchLine(elements.jdCompanyDetails, "HQ", co.headquarters);
+      appendResearchLine(elements.jdCompanyDetails, "Website", co.website, co.website);
+      appendResearchLine(elements.jdCompanyDetails, "Notes", co.reliability_notes);
     }
   }
 
-  const job = data.job || {};
-  if (elements.jdJobCard && (job.is_verified != null || job.notes)) {
+  const job = result.job && typeof result.job === "object" ? result.job : {};
+  const foundOn = Array.isArray(job.found_on) ? job.found_on.filter((item) => item !== null && item !== undefined) : [];
+  const jobUrls = Array.isArray(job.job_urls)
+    ? job.job_urls.map(normalizeResearchHttpUrl).filter(Boolean)
+    : [];
+  const hasJobDetails = typeof job.is_verified === "boolean" || job.location || foundOn.length || job.notes || jobUrls.length;
+  if (elements.jdJobCard && hasJobDetails) {
     elements.jdJobCard.hidden = false;
-    if (elements.jdJobBadges) {
-      elements.jdJobBadges.innerHTML = job.is_verified
-        ? '<span class="chip success">Active listing found</span>'
-        : '<span class="chip danger">No active listing found</span>';
+    if (elements.jdJobBadges && typeof job.is_verified === "boolean") {
+      appendResearchChip(
+        elements.jdJobBadges,
+        job.is_verified ? "Active listing found" : "No active listing found",
+        job.is_verified ? "success" : "danger",
+      );
     }
     if (elements.jdJobDetails) {
-      const lines = [];
-      if (job.location) lines.push({ label: "Location", value: job.location });
-      if (job.found_on?.length) lines.push({ label: "Found on", value: job.found_on.join(", ") });
-      if (job.notes) lines.push({ label: "Notes", value: job.notes });
-      const linksHtml = (job.job_urls || []).filter(Boolean).map(u =>
-        `<a class="research-link" href="${u}" target="_blank" rel="noopener">${u}</a>`
-      ).join("<br>");
-      elements.jdJobDetails.innerHTML =
-        lines.map(l => `<div class="research-line"><span class="research-line-label">${l.label}</span><span class="research-line-value">${l.value}</span></div>`).join("") +
-        (linksHtml ? `<div class="research-line"><span class="research-line-label">Links</span><span class="research-line-value">${linksHtml}</span></div>` : "");
+      appendResearchLine(elements.jdJobDetails, "Location", job.location);
+      appendResearchLine(elements.jdJobDetails, "Found on", foundOn.map(String).join(", "));
+      appendResearchLine(elements.jdJobDetails, "Notes", job.notes);
+      for (const jobUrl of jobUrls) {
+        appendResearchLine(elements.jdJobDetails, "Link", jobUrl, jobUrl);
+      }
     }
   }
 
-  const sal = data.salary || {};
-  if (elements.jdSalaryCard && (sal.low || sal.mid || sal.high)) {
+  const sal = result.salary && typeof result.salary === "object" ? result.salary : {};
+  const salaryValues = [sal.low, sal.mid, sal.high].map((value) => Number(value));
+  const hasSalary = salaryValues.some((value) => Number.isFinite(value) && value > 0);
+  if (elements.jdSalaryCard && hasSalary) {
     elements.jdSalaryCard.hidden = false;
-    const currency = (sal.currency || "").trim().toUpperCase();
+    const currency = String(sal.currency || "").trim().toUpperCase();
     if (elements.jdSalaryBadges && sal.experience_level) {
-      elements.jdSalaryBadges.innerHTML = `<span class="chip">${sal.experience_level}</span>`;
+      appendResearchChip(elements.jdSalaryBadges, sal.experience_level);
     }
     if (elements.jdSalaryRange) {
       // INR: abbreviate to lakhs (L) or crores (Cr). Others: use locale formatting.
-      const fmt = (n) => {
-        if (!n) return "—";
+      const fmt = (rawValue) => {
+        const n = Number(rawValue);
+        if (!Number.isFinite(n) || n <= 0) return "—";
         if (currency === "INR") {
           if (n >= 10000000) return `${(n / 10000000).toFixed(2)} Cr`;
           if (n >= 100000)   return `${(n / 100000).toFixed(1)} L`;
@@ -2845,16 +3155,14 @@ function renderResearchResults(data) {
         return n.toLocaleString();
       };
       const sym = { INR: "₹", USD: "$", GBP: "£", EUR: "€", AED: "AED", SGD: "S$", AUD: "A$", CAD: "C$" }[currency] || currency;
-      elements.jdSalaryRange.innerHTML = `
-        <div class="salary-figure"><div class="salary-figure-label">Low</div><div class="salary-figure-value">${sym}${fmt(sal.low)}</div></div>
-        <div class="salary-separator">–</div>
-        <div class="salary-figure"><div class="salary-figure-label">Mid</div><div class="salary-figure-value">${sym}${fmt(sal.mid)}</div></div>
-        <div class="salary-separator">–</div>
-        <div class="salary-figure"><div class="salary-figure-label">High</div><div class="salary-figure-value">${sym}${fmt(sal.high)}</div></div>
-      `;
+      appendSalaryFigure(elements.jdSalaryRange, "Low", `${sym}${fmt(sal.low)}`);
+      appendSalarySeparator(elements.jdSalaryRange);
+      appendSalaryFigure(elements.jdSalaryRange, "Mid", `${sym}${fmt(sal.mid)}`);
+      appendSalarySeparator(elements.jdSalaryRange);
+      appendSalaryFigure(elements.jdSalaryRange, "High", `${sym}${fmt(sal.high)}`);
     }
     if (elements.jdSalaryDetails && sal.notes) {
-      elements.jdSalaryDetails.innerHTML = `<div class="research-line"><span class="research-line-value">${sal.notes}</span></div>`;
+      appendResearchLine(elements.jdSalaryDetails, "Notes", sal.notes);
     }
   }
 }
@@ -2981,16 +3289,21 @@ function bindJobPage() {
   bindSharedWorkspaceActions();
   if (elements.jdInput) {
     elements.jdInput.value = state.jdText;
-    elements.jdInput.addEventListener("input", analyzeJobDescription);
-    elements.jdInput.addEventListener("paste", () => {
-      // Let the paste event populate the textarea first, then process
-      setTimeout(autoProcessJD, 150);
+    elements.jdInput.addEventListener("input", () => {
+      state.jdExtractedJobTitle = null;
+      invalidateResearchRequest();
+      resetResearchResults({ hidePanel: true });
+      analyzeJobDescription();
     });
   }
   elements.analyzeJdButton?.addEventListener("click", analyzeJobDescription);
   elements.jdUploadButton?.addEventListener("click", uploadJobDescriptionFile);
-  elements.jdExtractCompanyButton?.addEventListener("click", () => extractCompanyFromJD({ autoResearch: true }));
+  elements.jdExtractCompanyButton?.addEventListener("click", () => extractCompanyFromJD());
   elements.jdResearchButton?.addEventListener("click", researchCompanyAndJob);
+  elements.jdCompanyInput?.addEventListener("input", () => {
+    invalidateResearchRequest();
+    resetResearchResults({ hidePanel: true });
+  });
   if (elements.jdFileInput && elements.jdFileLabel) {
     elements.jdFileInput.addEventListener("change", () => {
       const file = elements.jdFileInput.files?.[0];
@@ -3004,6 +3317,8 @@ function bindProfileSelectorPage() {
   elements.profileForm?.addEventListener("submit", createProfileSubmit);
   elements.profileUpdateForm?.addEventListener("submit", updateManagedProfile);
   elements.deleteProfileButton?.addEventListener("click", deleteManagedProfile);
+  const createProfileModal = document.getElementById("create-profile-modal");
+  createProfileModal?.addEventListener("keydown", handleCreateProfileModalKeydown);
   document.getElementById("pmodal-close-btn")?.addEventListener("click", hideCreateProfileModal);
   document.getElementById("pmodal-backdrop")?.addEventListener("click", hideCreateProfileModal);
 }
@@ -3035,11 +3350,6 @@ async function ensureAuthenticated() {
     return true;
   } catch (error) {
     if (error.status === 401) {
-      state.user = null;
-      if (page === "login" || page === "register") {
-        return false;
-      }
-      redirectToLogin();
       return false;
     }
     throw error;
@@ -3303,14 +3613,22 @@ async function loadJobApplierHistory() {
 }
 
 function bindJobApplierPage() {
-  document.getElementById("job-applier-start-button")?.addEventListener("click", startJobApplication);
+  bindSharedWorkspaceActions();
+  const startButton = document.getElementById("job-applier-start-button");
   const summaryEl = document.getElementById("job-applier-engine-summary");
+  if (state.capabilities?.job_applier === false) {
+    if (startButton) startButton.disabled = true;
+    if (summaryEl) summaryEl.textContent = "Job Applier is disabled on this server.";
+    return;
+  }
+  startButton?.addEventListener("click", startJobApplication);
   if (summaryEl) {
     summaryEl.textContent = "The browser opens visibly on this machine — watch for it after you click Start.";
   }
 }
 
 async function refreshJobApplierPage() {
+  if (state.capabilities?.job_applier === false) return;
   await loadJobApplierHistory();
 }
 
@@ -3325,6 +3643,54 @@ async function initJobApplierPage() {
 
 // ── Resume Page ──────────────────────────────────────────────
 
+function updateResumeDocumentControls(kind) {
+  const isCv = kind === "cv";
+  const editor = document.getElementById(isCv ? "cv-content" : "resume-content");
+  const hasContent = Boolean(editor?.value?.trim());
+  const copyButton = document.getElementById(isCv ? "copy-cv-button" : "copy-resume-button");
+  const printButton = document.getElementById(isCv ? "download-cv-button" : "download-resume-button");
+  if (copyButton) copyButton.disabled = !hasContent;
+  if (printButton) printButton.disabled = !hasContent;
+}
+
+function printResumeDocument(kind) {
+  const isCv = kind === "cv";
+  const editor = document.getElementById(isCv ? "cv-content" : "resume-content");
+  const content = editor?.value?.trim() || "";
+  if (!content) {
+    showToast(`Generate or enter ${isCv ? "CV" : "resume"} content before printing.`, "error");
+    return;
+  }
+
+  const printView = document.getElementById("document-print-view");
+  const printTitle = document.getElementById("document-print-title");
+  const printContent = document.getElementById("document-print-content");
+  if (!printView || !printTitle || !printContent || typeof window.print !== "function") {
+    showToast("Printing is not available in this browser.", "error");
+    return;
+  }
+
+  const label = isCv ? "Curriculum Vitae" : "Resume";
+  const originalDocumentTitle = document.title;
+  printTitle.textContent = label;
+  printContent.textContent = content;
+  printView.hidden = false;
+  printView.setAttribute("aria-hidden", "false");
+  document.body.classList.add("is-document-printing");
+  document.title = `${currentProfile()?.name || "RAGume"} · ${label}`;
+
+  try {
+    window.print();
+  } catch {
+    showToast("The browser could not open the print dialog.", "error");
+  } finally {
+    document.title = originalDocumentTitle;
+    document.body.classList.remove("is-document-printing");
+    printView.hidden = true;
+    printView.setAttribute("aria-hidden", "true");
+  }
+}
+
 async function loadResumeContent() {
   try {
     const data = await apiFetch(withProfileQuery("/resume/content"));
@@ -3334,20 +3700,14 @@ async function loadResumeContent() {
     const cvStatus = document.getElementById("cv-status");
     if (resumeEl && data.resume) {
       resumeEl.value = data.resume;
-      const copyBtn = document.getElementById("copy-resume-button");
-      const dlBtn = document.getElementById("download-resume-button");
-      if (copyBtn) copyBtn.disabled = false;
-      if (dlBtn) dlBtn.disabled = false;
       if (resumeStatus) resumeStatus.textContent = "Auto-generated from your profile. Edit freely.";
     }
     if (cvEl && data.cv) {
       cvEl.value = data.cv;
-      const copyBtn = document.getElementById("copy-cv-button");
-      const dlBtn = document.getElementById("download-cv-button");
-      if (copyBtn) copyBtn.disabled = false;
-      if (dlBtn) dlBtn.disabled = false;
       if (cvStatus) cvStatus.textContent = "Auto-generated from your profile. Edit freely.";
     }
+    updateResumeDocumentControls("resume");
+    updateResumeDocumentControls("cv");
     if (typeof gsap !== "undefined") {
       const panes = document.querySelectorAll("#resume-pane, #cv-pane");
       gsap.from(panes, { opacity: 0, y: 10, duration: 0.35, ease: "power2.out", clearProps: "all" });
@@ -3357,8 +3717,8 @@ async function loadResumeContent() {
   }
 }
 
-async function generateResumeContent() {
-  const btn = document.getElementById("generate-resume-button");
+async function generateResumeContent(event) {
+  const btn = event?.currentTarget || document.getElementById("generate-resume-button");
   try {
     if (btn) { btn.dataset.originalLabel = btn.textContent; btn.textContent = "Generating…"; btn.disabled = true; }
     const data = await apiFetch(withProfileQuery("/resume/generate"), { method: "POST" });
@@ -3368,16 +3728,14 @@ async function generateResumeContent() {
     const cvStatus = document.getElementById("cv-status");
     if (resumeEl && data.resume) {
       resumeEl.value = data.resume;
-      document.getElementById("copy-resume-button")?.removeAttribute("disabled");
-      document.getElementById("download-resume-button")?.removeAttribute("disabled");
       if (resumeStatus) resumeStatus.textContent = "Generated successfully. Edit freely.";
     }
     if (cvEl && data.cv) {
       cvEl.value = data.cv;
-      document.getElementById("copy-cv-button")?.removeAttribute("disabled");
-      document.getElementById("download-cv-button")?.removeAttribute("disabled");
       if (cvStatus) cvStatus.textContent = "Generated successfully. Edit freely.";
     }
+    updateResumeDocumentControls("resume");
+    updateResumeDocumentControls("cv");
     showToast("Resume and CV generated from your profile.");
   } catch (error) {
     showToast(error.message || "Generation failed.", "error");
@@ -3387,10 +3745,15 @@ async function generateResumeContent() {
 }
 
 function bindResumePage() {
+  bindSharedWorkspaceActions();
   document.getElementById("generate-resume-button")?.addEventListener("click", generateResumeContent);
   document.getElementById("sync-resume-button")?.addEventListener("click", generateResumeContent);
   document.getElementById("generate-cv-button")?.addEventListener("click", generateResumeContent);
   document.getElementById("sync-cv-button")?.addEventListener("click", generateResumeContent);
+  document.getElementById("download-resume-button")?.addEventListener("click", () => printResumeDocument("resume"));
+  document.getElementById("download-cv-button")?.addEventListener("click", () => printResumeDocument("cv"));
+  document.getElementById("resume-content")?.addEventListener("input", () => updateResumeDocumentControls("resume"));
+  document.getElementById("cv-content")?.addEventListener("input", () => updateResumeDocumentControls("cv"));
 }
 
 async function refreshResumePage() {
@@ -3574,6 +3937,7 @@ function _animatePageIn() {
 async function init() {
   _animatePageIn();
   try {
+    await loadCapabilities();
     if (page === "login") {
       await initLoginPage();
       return;
@@ -3607,5 +3971,16 @@ async function init() {
     showToast(error.message || "Something went wrong.", "error");
   }
 }
+
+export {
+  apiFetch,
+  clearSensitiveClientState,
+  logout,
+  normalizeResearchHttpUrl,
+  printResumeDocument,
+  renderResearchResults,
+  researchCompanyAndJob,
+  resetResearchResults,
+};
 
 init();

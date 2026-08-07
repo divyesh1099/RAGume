@@ -1,7 +1,7 @@
 import datetime as dt
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class UserRead(BaseModel):
@@ -122,6 +122,8 @@ class EvidenceAssessmentRead(BaseModel):
     metric_entities: list[str] = Field(default_factory=list)
     action_signal: bool
     skill_signal_count: int
+    lexical_coverage: float = 0.0
+    unsupported_metrics: list[str] = Field(default_factory=list)
 
 
 class ClaimDetailRead(ClaimRead):
@@ -182,6 +184,20 @@ class JobDescriptionParseResponse(BaseModel):
     filename: str
     text: str
     parse_metadata: dict
+
+
+class JobDescriptionCompanyExtractRequest(BaseModel):
+    jd_text: str = Field(min_length=1, max_length=50_000)
+
+    model_config = {"extra": "forbid", "str_strip_whitespace": True}
+
+
+class JobDescriptionResearchRequest(BaseModel):
+    company_name: str = Field(min_length=1, max_length=240)
+    job_title: str = Field(default="", max_length=300)
+    jd_text: str = Field(default="", max_length=50_000)
+
+    model_config = {"extra": "forbid", "str_strip_whitespace": True}
 
 
 class ResumeParserBackendRead(BaseModel):
@@ -637,6 +653,16 @@ class JobApplicationStartRequest(BaseModel):
     job_url: str = Field(min_length=1, max_length=2048)
     profile_id: str | None = None
     document_id: str | None = None
+
+    @field_validator("job_url")
+    @classmethod
+    def validate_job_url_shape(cls, value: str) -> str:
+        # Full DNS/IP validation is repeated at the service boundary and for every browser
+        # navigation. Keeping the schema check DNS-free makes malformed/private literals a 422
+        # without coupling request parsing to network availability.
+        from app.services.job_applier import validate_job_url
+
+        return validate_job_url(value, resolve_dns=False)
 
 
 class JobApplicationRead(BaseModel):

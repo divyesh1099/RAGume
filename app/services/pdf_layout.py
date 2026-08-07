@@ -7,6 +7,12 @@ from typing import Any
 
 import fitz
 
+from app.services.parsing_limits import (
+    DocumentLimitError,
+    ParsingLimits,
+    enforce_extracted_text_limits,
+)
+
 
 HEADER_MAX_Y = 92.0
 WIDE_BLOCK_RATIO = 0.72
@@ -93,15 +99,69 @@ def _order_page_blocks(blocks: list[dict[str, Any]], page_width: float) -> list[
     return ordered
 
 
-def extract_pdf_layout(path: Path) -> dict[str, Any]:
+def extract_pdf_layout(
+    path: Path,
+    *,
+    limits: ParsingLimits | None = None,
+) -> dict[str, Any]:
+    resolved_limits = limits or ParsingLimits()
     document = fitz.open(path)
     pages: list[dict[str, Any]] = []
     all_blocks: list[dict[str, Any]] = []
     all_links: list[dict[str, Any]] = []
     body_font_samples: list[float] = []
+    embedded_resource_count = 0
+    layout_item_count = 0
+    extracted_character_count = 0
+    image_pixel_count = 0
 
     try:
+        page_count = document.page_count
+        if page_count > resolved_limits.max_pages:
+            raise DocumentLimitError(
+                f"The PDF exceeds the configured page limit ({resolved_limits.max_pages:,})."
+            )
+        pdf_object_count = document.xref_length()
+        if pdf_object_count > resolved_limits.max_pdf_objects:
+            raise DocumentLimitError(
+                f"The PDF exceeds the configured object limit ({resolved_limits.max_pdf_objects:,})."
+            )
+
         for page_index, page in enumerate(document):
+            page_width = float(page.rect.width)
+            page_height = float(page.rect.height)
+            if (
+                page_width > resolved_limits.max_pdf_page_dimension
+                or page_height > resolved_limits.max_pdf_page_dimension
+                or page_width * page_height > resolved_limits.max_pdf_page_area
+            ):
+                raise DocumentLimitError(
+                    "A PDF page exceeds the configured geometry limit."
+                )
+
+            page_images = page.get_images(full=True)
+            embedded_resource_count += len(page_images)
+            if embedded_resource_count > resolved_limits.max_embedded_resources:
+                raise DocumentLimitError(
+                    "The PDF exceeds the configured embedded-resource limit "
+                    f"({resolved_limits.max_embedded_resources:,})."
+                )
+            for image in page_images:
+                if len(image) < 4:
+                    continue
+                image_pixels = max(0, int(image[2])) * max(0, int(image[3]))
+                if image_pixels > resolved_limits.max_pdf_image_pixels:
+                    raise DocumentLimitError(
+                        "An embedded PDF image exceeds the configured pixel limit "
+                        f"({resolved_limits.max_pdf_image_pixels:,})."
+                    )
+                image_pixel_count += image_pixels
+                if image_pixel_count > resolved_limits.max_pdf_total_image_pixels:
+                    raise DocumentLimitError(
+                        "Embedded PDF images exceed the configured total pixel limit "
+                        f"({resolved_limits.max_pdf_total_image_pixels:,})."
+                    )
+
             page_links = [
                 {
                     "page": page_index,
@@ -111,13 +171,24 @@ def extract_pdf_layout(path: Path) -> dict[str, Any]:
                 for item in page.get_links()
                 if item.get("uri")
             ]
+            embedded_resource_count += len(page_links)
+            if embedded_resource_count > resolved_limits.max_embedded_resources:
+                raise DocumentLimitError(
+                    "The PDF exceeds the configured embedded-resource limit "
+                    f"({resolved_limits.max_embedded_resources:,})."
+                )
             all_links.extend(page_links)
 
             page_dict = page.get_text("dict")
-            page_width = float(page.rect.width)
             block_items: list[dict[str, Any]] = []
 
             for raw_block in page_dict.get("blocks", []):
+                layout_item_count += 1
+                if layout_item_count > resolved_limits.max_layout_items:
+                    raise DocumentLimitError(
+                        "The PDF exceeds the configured layout-item limit "
+                        f"({resolved_limits.max_layout_items:,})."
+                    )
                 lines = raw_block.get("lines")
                 if not lines:
                     continue
@@ -130,9 +201,21 @@ def extract_pdf_layout(path: Path) -> dict[str, Any]:
 
                 for raw_line in lines:
                     spans = raw_line.get("spans", [])
+                    layout_item_count += 1 + len(spans)
+                    if layout_item_count > resolved_limits.max_layout_items:
+                        raise DocumentLimitError(
+                            "The PDF exceeds the configured layout-item limit "
+                            f"({resolved_limits.max_layout_items:,})."
+                        )
                     text = _clean_line("".join(span.get("text", "") for span in spans))
                     if not text:
                         continue
+                    extracted_character_count += len(text) + 1
+                    if extracted_character_count > resolved_limits.max_extracted_text_chars:
+                        raise DocumentLimitError(
+                            "Extracted text exceeds the configured character limit "
+                            f"({resolved_limits.max_extracted_text_chars:,})."
+                        )
                     line_texts.append(text)
 
                     for span in spans:
@@ -179,7 +262,7 @@ def extract_pdf_layout(path: Path) -> dict[str, Any]:
                 {
                     "page_index": page_index,
                     "width": page_width,
-                    "height": float(page.rect.height),
+                    "height": page_height,
                     "blocks": ordered_blocks,
                 }
             )
@@ -189,12 +272,17 @@ def extract_pdf_layout(path: Path) -> dict[str, Any]:
 
     body_font_size = median(body_font_samples) if body_font_samples else 11.0
     text = "\n\n".join(block["text"] for block in all_blocks if block["text"])
+    enforce_extracted_text_limits(text, resolved_limits)
     return {
         "parser": "pymupdf_layout",
         "page_count": len(pages),
         "block_count": len(all_blocks),
         "link_count": len(all_links),
         "body_font_size": round(float(body_font_size), 2),
+        "pdf_object_count": pdf_object_count,
+        "embedded_resource_count": embedded_resource_count,
+        "image_pixel_count": image_pixel_count,
+        "layout_item_count": layout_item_count,
         "text": text,
         "pages": pages,
         "links": all_links,

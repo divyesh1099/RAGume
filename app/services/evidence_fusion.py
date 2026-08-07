@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -744,8 +745,10 @@ def _build_fusion_claims(session: Session, profile: Profile) -> tuple[list[Fusio
             .where(
                 StructuredProfileClaim.profile_id == profile.id,
                 StructuredProfileClaim.admission_status == "admit",
-                StructuredProfileClaim.status != "rejected",
-                StructuredProfileClaim.status != "duplicate",
+                # Admission is an automated quality signal, not human consent.
+                # Only explicitly accepted or edited claims may enter canonical
+                # profile fusion and downstream resume generation.
+                StructuredProfileClaim.status.in_({"accepted", "edited"}),
             )
             .order_by(StructuredProfileClaim.section.asc(), StructuredProfileClaim.position.asc(), StructuredProfileClaim.created_at.asc())
         ).all()
@@ -777,7 +780,9 @@ def _build_group(
     review_reason: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> ClaimGroup:
+    now = dt.datetime.now(dt.UTC)
     return ClaimGroup(
+        id=str(uuid.uuid4()),
         profile_id=profile.id,
         group_type=group_type,
         canonical_key=canonical_key,
@@ -789,6 +794,8 @@ def _build_group(
         status=status,
         claim_ids_json=[claim.claim.id for claim in claims],
         group_metadata=metadata or {},
+        created_at=now,
+        updated_at=now,
     )
 
 
@@ -802,8 +809,11 @@ def _anomaly(
     candidate_values: list[dict[str, Any]],
     recommended_action: str,
 ) -> ProfileAnomaly:
+    now = dt.datetime.now(dt.UTC)
     return ProfileAnomaly(
+        id=str(uuid.uuid4()),
         profile_id=profile.id,
+        claim_group_id=group.id if group is not None else None,
         claim_group=group,
         anomaly_type=anomaly_type,
         severity=severity,
@@ -811,6 +821,8 @@ def _anomaly(
         candidate_values_json=candidate_values,
         recommended_action=recommended_action,
         status="open",
+        created_at=now,
+        updated_at=now,
     )
 
 
@@ -2463,6 +2475,7 @@ def fuse_profile(
     *,
     view: str | None = None,
     settings: Settings | None = None,
+    persist: bool = True,
 ) -> dict[str, Any]:
     raw_claims, documents = _build_fusion_claims(session, profile)
     normalized_claims = [normalize_claim(claim, user=user) for claim in raw_claims]
@@ -2481,7 +2494,8 @@ def fuse_profile(
     anomalies.extend(duplicate_anomalies)
     anomalies.extend(detect_anomalies(profile, groups))
 
-    groups, anomalies = _persist_fusion(session, profile, groups, anomalies)
+    if persist:
+        groups, anomalies = _persist_fusion(session, profile, groups, anomalies)
     master_profile = build_canonical_profile(profile, groups, user, documents)
     compiled_views = compile_profile_views(master_profile, groups, documents, user)
     resolved_view = _clean_text(view) or _clean_text(master_profile.get("profile_view")) or _clean_text(master_profile.get("profile_focus")) or "master"

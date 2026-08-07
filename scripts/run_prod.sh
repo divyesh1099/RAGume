@@ -15,11 +15,12 @@ export APP_ENV="${APP_ENV:-production}"
 export SERVER_HOST="${SERVER_HOST:-127.0.0.1}"
 export SERVER_PORT="${SERVER_PORT:-8000}"
 export LOG_LEVEL="${LOG_LEVEL:-info}"
+FORWARDED_ALLOW_IPS="${FORWARDED_ALLOW_IPS:-127.0.0.1}"
 
 exec "$VENV_PYTHON" -m uvicorn app.main:create_app \
   --factory \
   --host "$SERVER_HOST" \
   --port "$SERVER_PORT" \
   --proxy-headers \
-  --forwarded-allow-ips="*" \
+  --forwarded-allow-ips="$FORWARDED_ALLOW_IPS" \
   --log-level "$LOG_LEVEL"

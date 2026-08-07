@@ -1,10 +1,16 @@
 from collections.abc import Generator
 from contextlib import contextmanager
-import datetime as dt
+from dataclasses import dataclass
+import os
 from pathlib import Path
-import uuid
 
-from sqlalchemy import create_engine, event, inspect, text
+from alembic import command
+from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util.exc import CommandError
+from sqlalchemy import create_engine, event, inspect
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -16,6 +22,37 @@ class Base(DeclarativeBase):
 
 _engine = None
 _session_factory: sessionmaker[Session] | None = None
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_STRICT_MIGRATION_ENVIRONMENTS = {"production", "staging", "demo"}
+
+
+class DatabaseMigrationError(RuntimeError):
+    """Raised when application startup finds an unmanaged database schema."""
+
+
+@dataclass(frozen=True)
+class DatabaseMigrationState:
+    status: str
+    current_revisions: tuple[str, ...]
+    head_revisions: tuple[str, ...]
+    application_tables: tuple[str, ...]
+    missing_tables: tuple[str, ...]
+    missing_columns: tuple[str, ...]
+
+    @property
+    def is_at_head(self) -> bool:
+        return self.status == "at_head"
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "current_revisions": list(self.current_revisions),
+            "head_revisions": list(self.head_revisions),
+            "application_tables": list(self.application_tables),
+            "missing_tables": list(self.missing_tables),
+            "missing_columns": list(self.missing_columns),
+            "is_at_head": self.is_at_head,
+        }
 
 
 def _sqlite_database_path(database_url: str) -> Path | None:
@@ -57,6 +94,8 @@ def init_engine(database_url: str | None = None) -> None:
     if database_url is None:
         database_url = get_settings().database_url
 
+    if _engine is not None:
+        _engine.dispose()
     _ensure_database_parent(database_url)
     connect_args = {"check_same_thread": False, "timeout": 30} if database_url.startswith("sqlite") else {}
     _engine = create_engine(
@@ -86,11 +125,19 @@ def get_session() -> Generator[Session, None, None]:
     session = _session_factory()
     try:
         yield session
+    except BaseException:
+        session.rollback()
+        raise
     finally:
         session.close()
 
 
-async def get_session_async() -> Generator[Session, None, None]:
+def get_session_async() -> Generator[Session, None, None]:
+    """FastAPI dependency retained under its historic name.
+
+    It is intentionally synchronous so FastAPI owns it in the same worker
+    thread as the blocking SQLAlchemy route handler.
+    """
     global _session_factory
 
     if _session_factory is None:
@@ -100,6 +147,9 @@ async def get_session_async() -> Generator[Session, None, None]:
     session = _session_factory()
     try:
         yield session
+    except BaseException:
+        session.rollback()
+        raise
     finally:
         session.close()
 
@@ -115,189 +165,97 @@ def session_scope() -> Generator[Session, None, None]:
     session = _session_factory()
     try:
         yield session
+    except BaseException:
+        session.rollback()
+        raise
     finally:
         session.close()
 
 
-def init_db() -> None:
+def _alembic_config() -> Config:
+    config = Config(str(_PROJECT_ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(_PROJECT_ROOT / "migrations"))
+    return config
+
+
+def get_database_migration_state(engine: Engine | None = None) -> DatabaseMigrationState:
     from app import models  # noqa: F401
 
+    resolved_engine = engine or get_engine()
+    script = ScriptDirectory.from_config(_alembic_config())
+    head_revisions = tuple(sorted(script.get_heads()))
+    expected_tables = set(Base.metadata.tables)
+
+    with resolved_engine.connect() as connection:
+        inspector = inspect(connection)
+        actual_tables = set(inspector.get_table_names())
+        application_tables = tuple(sorted(actual_tables.intersection(expected_tables)))
+        missing_tables = tuple(sorted(expected_tables - actual_tables))
+        missing_columns: list[str] = []
+        for table_name in sorted(expected_tables.intersection(actual_tables)):
+            actual_columns = {column["name"] for column in inspector.get_columns(table_name)}
+            expected_columns = set(Base.metadata.tables[table_name].columns.keys())
+            missing_columns.extend(
+                f"{table_name}.{column_name}"
+                for column_name in sorted(expected_columns - actual_columns)
+            )
+        migration_context = MigrationContext.configure(connection)
+        current_revisions = tuple(sorted(migration_context.get_current_heads()))
+
+    if current_revisions == head_revisions and not missing_tables and not missing_columns:
+        status = "at_head"
+    elif not current_revisions:
+        status = "unversioned" if application_tables else "empty"
+    elif missing_tables or missing_columns:
+        status = "schema_incomplete"
+    else:
+        try:
+            known_revisions = all(script.get_revision(revision) is not None for revision in current_revisions)
+        except CommandError:
+            known_revisions = False
+        status = "behind" if known_revisions else "unknown_revision"
+
+    return DatabaseMigrationState(
+        status=status,
+        current_revisions=current_revisions,
+        head_revisions=head_revisions,
+        application_tables=application_tables,
+        missing_tables=missing_tables,
+        missing_columns=tuple(missing_columns),
+    )
+
+
+def require_database_at_head(engine: Engine | None = None) -> DatabaseMigrationState:
+    state = get_database_migration_state(engine)
+    if state.is_at_head:
+        return state
+
+    current = ",".join(state.current_revisions) or state.status
+    expected = ",".join(state.head_revisions) or "no migration head found"
+    raise DatabaseMigrationError(
+        "Database schema is not ready "
+        f"(status={state.status}, current={current}, expected={expected}). "
+        "Run `alembic upgrade head` as a deployment step before starting the application. "
+        "Startup did not modify the schema."
+    )
+
+
+def upgrade_database(engine: Engine | None = None) -> DatabaseMigrationState:
+    resolved_engine = engine or get_engine()
+    config = _alembic_config()
+    with resolved_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+    return require_database_at_head(resolved_engine)
+
+
+def init_db(*, app_env: str | None = None) -> None:
+    from app import models  # noqa: F401
+
+    configured_environment = app_env or os.environ.get("APP_ENV") or get_settings().app_env
+    environment = configured_environment.strip().lower()
     engine = get_engine()
-    Base.metadata.create_all(bind=engine)
-    _run_startup_migrations(engine)
-
-
-def _column_names(connection, table_name: str) -> set[str]:
-    return {column["name"] for column in inspect(connection).get_columns(table_name)}
-
-
-def _run_startup_migrations(engine) -> None:
-    with engine.begin() as connection:
-        table_names = set(inspect(connection).get_table_names())
-        if "profiles" not in table_names:
-            return
-
-        profile_columns = _column_names(connection, "profiles")
-        if "user_id" not in profile_columns:
-            connection.execute(text("ALTER TABLE profiles ADD COLUMN user_id VARCHAR(36)"))
-        if "profile_data" not in profile_columns:
-            connection.execute(text("ALTER TABLE profiles ADD COLUMN profile_data JSON"))
-            connection.execute(text("UPDATE profiles SET profile_data = '{}' WHERE profile_data IS NULL"))
-        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_user_id ON profiles (user_id)"))
-
-        default_profile_id = connection.execute(
-            text("SELECT id FROM profiles ORDER BY created_at ASC, name ASC LIMIT 1")
-        ).scalar_one_or_none()
-        documents_exist = False
-        if "documents" in table_names:
-            documents_exist = bool(connection.execute(text("SELECT 1 FROM documents LIMIT 1")).scalar_one_or_none())
-        if default_profile_id is None and documents_exist:
-            default_profile_id = str(uuid.uuid4())
-            now = dt.datetime.now(dt.UTC)
-            connection.execute(
-                text(
-                    "INSERT INTO profiles (id, user_id, name, created_at, updated_at) "
-                    "VALUES (:id, :user_id, :name, :created_at, :updated_at)"
-                ),
-                {
-                    "id": default_profile_id,
-                    "user_id": None,
-                    "name": "Primary Profile",
-                    "created_at": now,
-                    "updated_at": now,
-                },
-            )
-
-        if "documents" in table_names:
-            document_columns = _column_names(connection, "documents")
-            if "profile_id" not in document_columns:
-                connection.execute(text("ALTER TABLE documents ADD COLUMN profile_id VARCHAR(36)"))
-            if default_profile_id is not None:
-                connection.execute(
-                    text(
-                        "UPDATE documents SET profile_id = :profile_id "
-                        "WHERE profile_id IS NULL OR profile_id = ''"
-                    ),
-                    {"profile_id": default_profile_id},
-                )
-            connection.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_profile_id ON documents (profile_id)"))
-
-        if "structured_profile_claims" in table_names:
-            structured_columns = _column_names(connection, "structured_profile_claims")
-            if "raw_value_json" not in structured_columns:
-                connection.execute(text("ALTER TABLE structured_profile_claims ADD COLUMN raw_value_json JSON"))
-                connection.execute(
-                    text(
-                        "UPDATE structured_profile_claims SET raw_value_json = value_json "
-                        "WHERE raw_value_json IS NULL"
-                    )
-                )
-            if "resolver_confidence" not in structured_columns:
-                connection.execute(text("ALTER TABLE structured_profile_claims ADD COLUMN resolver_confidence FLOAT"))
-                connection.execute(
-                    text(
-                        "UPDATE structured_profile_claims SET resolver_confidence = confidence "
-                        "WHERE resolver_confidence IS NULL"
-                    )
-                )
-            if "resolver_action" not in structured_columns:
-                connection.execute(text("ALTER TABLE structured_profile_claims ADD COLUMN resolver_action VARCHAR(32)"))
-                connection.execute(
-                    text(
-                        "UPDATE structured_profile_claims SET resolver_action = 'keep' "
-                        "WHERE resolver_action IS NULL"
-                    )
-                )
-            if "resolver_evidence" not in structured_columns:
-                connection.execute(text("ALTER TABLE structured_profile_claims ADD COLUMN resolver_evidence JSON"))
-                connection.execute(
-                    text(
-                        "UPDATE structured_profile_claims SET resolver_evidence = '[]' "
-                        "WHERE resolver_evidence IS NULL"
-                    )
-                )
-            if "admission_status" not in structured_columns:
-                connection.execute(text("ALTER TABLE structured_profile_claims ADD COLUMN admission_status VARCHAR(24)"))
-                connection.execute(
-                    text(
-                        "UPDATE structured_profile_claims SET admission_status = CASE "
-                        "WHEN status IN ('accepted', 'edited') THEN 'admit' "
-                        "WHEN status IN ('rejected', 'duplicate') THEN 'reject_noise' "
-                        "ELSE 'needs_review' END "
-                        "WHERE admission_status IS NULL"
-                    )
-                )
-            if "admission_reason" not in structured_columns:
-                connection.execute(text("ALTER TABLE structured_profile_claims ADD COLUMN admission_reason VARCHAR(120)"))
-            if "admission_score" not in structured_columns:
-                connection.execute(text("ALTER TABLE structured_profile_claims ADD COLUMN admission_score FLOAT"))
-                connection.execute(
-                    text(
-                        "UPDATE structured_profile_claims SET admission_score = "
-                        "COALESCE(resolver_confidence, confidence, 0.0) "
-                        "WHERE admission_score IS NULL"
-                    )
-                )
-            if "suggested_section" not in structured_columns:
-                connection.execute(text("ALTER TABLE structured_profile_claims ADD COLUMN suggested_section VARCHAR(50)"))
-            connection.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_structured_profile_claims_resolver_action "
-                    "ON structured_profile_claims (resolver_action)"
-                )
-            )
-            connection.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_structured_profile_claims_admission_status "
-                    "ON structured_profile_claims (admission_status)"
-                )
-            )
-
-        if "correction_embeddings" in table_names:
-            correction_embedding_columns = _column_names(connection, "correction_embeddings")
-            if "provider" not in correction_embedding_columns:
-                connection.execute(text("ALTER TABLE correction_embeddings ADD COLUMN provider VARCHAR(40)"))
-                connection.execute(
-                    text(
-                        "UPDATE correction_embeddings SET provider = 'openai' "
-                        "WHERE provider IS NULL OR provider = ''"
-                    )
-                )
-            connection.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_correction_embeddings_profile_provider "
-                    "ON correction_embeddings (profile_id, provider)"
-                )
-            )
-
-        if "profile_graph_nodes" in table_names:
-            graph_node_columns = _column_names(connection, "profile_graph_nodes")
-            if "profile_id" not in graph_node_columns:
-                connection.execute(text("ALTER TABLE profile_graph_nodes ADD COLUMN profile_id VARCHAR(36)"))
-            if default_profile_id is not None:
-                connection.execute(
-                    text(
-                        "UPDATE profile_graph_nodes SET profile_id = :profile_id "
-                        "WHERE profile_id IS NULL OR profile_id = ''"
-                    ),
-                    {"profile_id": default_profile_id},
-                )
-            connection.execute(
-                text("CREATE INDEX IF NOT EXISTS ix_profile_graph_nodes_profile_id ON profile_graph_nodes (profile_id)")
-            )
-
-        if "profile_graph_edges" in table_names:
-            graph_edge_columns = _column_names(connection, "profile_graph_edges")
-            if "profile_id" not in graph_edge_columns:
-                connection.execute(text("ALTER TABLE profile_graph_edges ADD COLUMN profile_id VARCHAR(36)"))
-            if default_profile_id is not None:
-                connection.execute(
-                    text(
-                        "UPDATE profile_graph_edges SET profile_id = :profile_id "
-                        "WHERE profile_id IS NULL OR profile_id = ''"
-                    ),
-                    {"profile_id": default_profile_id},
-                )
-            connection.execute(
-                text("CREATE INDEX IF NOT EXISTS ix_profile_graph_edges_profile_id ON profile_graph_edges (profile_id)")
-            )
+    if environment in _STRICT_MIGRATION_ENVIRONMENTS:
+        require_database_at_head(engine)
+        return
+    upgrade_database(engine)

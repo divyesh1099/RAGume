@@ -4,9 +4,9 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>RAGume · Evidence</title>
-    <meta name="description" content="Upload evidence and let the profile update automatically.">
+    <meta name="description" content="Upload evidence, inspect extraction, and review it before profile publication.">
     <link rel="stylesheet" href="/assets/styles.css">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+    <script defer src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js" integrity="sha512-7eHRwcbYkK4d9g/6tD/mhkf++eoTHwpNM9woBxtPUBWm67zeAfFC+HrdoE2GanKeocly/VxeLvIqwvCdk7qScg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   </head>
   <body data-page="evidence">
     <div class="app-shell">
@@ -41,7 +41,7 @@
       <main class="main-content">
         <div class="page-header">
           <h1>Evidence</h1>
-          <p>Upload resumes, certificates, and project notes. The profile updates automatically.</p>
+          <p>Upload resumes, certificates, and project notes, then review extracted facts before publication.</p>
           <div class="page-context">
             <span class="page-context-meta" id="engine-summary">Connecting to workspace.</span>
           </div>
@@ -95,7 +95,7 @@
               </div>
               <button class="primary-button" type="submit" id="upload-button">Upload evidence</button>
             </form>
-            <p class="subtle" id="upload-status">New uploads are processed and merged into the current profile.</p>
+            <p class="subtle" id="upload-status">New uploads are extracted as pending claims. Review them in Profile Studio before use.</p>
           </article>
 
           <article class="surface">
@@ -134,7 +134,7 @@
         <article class="surface">
           <div class="surface-header">
             <div>
-              <span class="eyebrow">Live profile</span>
+            <span class="eyebrow">Extraction preview</span>
               <h2>Current profile snapshot</h2>
             </div>
             <a class="secondary-button" href="/profile">Open Profile Studio</a>
@@ -143,7 +143,7 @@
             <div class="profile-block">
               <span class="profile-block-label">Identity</span>
               <div id="profile-identity-card" class="stack-list">
-                <div class="empty-state">Identity details will appear here after upload.</div>
+                <div class="empty-state">Unreviewed identity details will appear here after upload.</div>
               </div>
             </div>
             <div class="profile-block">

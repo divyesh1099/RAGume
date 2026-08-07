@@ -13,13 +13,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime as dt
+import hashlib
+import ipaddress
 import json
 import logging
+import os
 import re
+import secrets
+import socket
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -34,6 +40,7 @@ LOGGER = logging.getLogger("ragume.job_applier")
 
 ACTIVE_STATUSES = {"pending", "running", "awaiting_human", "awaiting_submit_confirmation"}
 ALLOWED_ACTIONS = {"fill", "fill_from_profile", "select", "click", "upload_resume", "need_human", "ready_to_submit"}
+SUBMIT_CONFIRMATION_TTL_S = 300.0
 
 SYSTEM_PROMPT = (
     "You are a careful job-application form-filling agent operating a real browser on behalf of "
@@ -222,11 +229,18 @@ _CAPTURE_SCRIPT = """
       index: idx,
       tag: el.tagName.toLowerCase(),
       type: el.getAttribute("type"),
+      effectiveType: "type" in el ? el.type : null,
       name: el.getAttribute("name"),
-      label: resolveLabel(el),
+      label: resolveLabel(el) || ((el.type === "submit" || el.type === "button") ? el.value : null),
       value: "value" in el ? el.value : null,
+      href: el.href || null,
       accept: el.getAttribute("accept"),
       required: !!el.required,
+      insideForm: !!el.closest("form"),
+      isSubmitControl: !!el.form && (
+        (el.tagName.toLowerCase() === "button" && el.type === "submit")
+        || (el.tagName.toLowerCase() === "input" && ["submit", "image"].includes(el.type))
+      ),
       options: el.tagName.toLowerCase() === "select"
         ? Array.from(el.options).map((o) => o.textContent.trim())
         : null,
@@ -253,6 +267,10 @@ class ActionExecutionError(RuntimeError):
     JS-heavy SPAs like LinkedIn) between the page snapshot and the action running."""
 
 
+class UnsafeJobURLError(ValueError):
+    """Raised when a job/application URL could reach anything other than a public web host."""
+
+
 ACTION_TIMEOUT_MS = 8000
 MAX_CONSECUTIVE_FAILURES = 3
 LOOP_HISTORY_LIMIT = 6
@@ -264,6 +282,108 @@ LLM_REQUEST_TIMEOUT_S = 120.0
 
 
 # --- Pure helpers (no Playwright/network involved - directly unit-testable) ---
+
+
+AddressResolver = Callable[..., list[tuple[Any, ...]]]
+
+
+def _public_ip_or_raise(raw_address: str, *, hostname: str) -> None:
+    """Reject every non-global address class, including IPv6 zone-qualified link-local IPs."""
+    candidate = raw_address.split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError as exc:
+        raise UnsafeJobURLError(f"Job URL host {hostname!r} resolved to an invalid IP address.") from exc
+    if (
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+        or not address.is_global
+    ):
+        raise UnsafeJobURLError("Job URLs must resolve only to public internet addresses.")
+
+
+def validate_job_url(
+    value: str,
+    *,
+    resolve_dns: bool = True,
+    resolver: AddressResolver | None = None,
+) -> str:
+    """Validate a user- or browser-supplied navigation target.
+
+    Structural checks are intentionally available without DNS resolution for the request schema.
+    The service boundary and browser navigation guard both run the complete DNS/IP check. Rejecting
+    *any* non-public answer prevents mixed public/private DNS responses from becoming an SSRF bypass.
+    """
+    url = (value or "").strip()
+    if not url or any(ord(character) < 0x20 for character in url) or "\\" in url:
+        raise UnsafeJobURLError("Job URL is invalid.")
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise UnsafeJobURLError("Job URL is invalid.") from exc
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise UnsafeJobURLError("Job URL must use http or https.")
+    if parsed.username is not None or parsed.password is not None:
+        raise UnsafeJobURLError("Job URL must not contain embedded credentials.")
+    if not parsed.hostname:
+        raise UnsafeJobURLError("Job URL must include a hostname.")
+    try:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        hostname = parsed.hostname.rstrip(".").encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError) as exc:
+        raise UnsafeJobURLError("Job URL has an invalid hostname or port.") from exc
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        raise UnsafeJobURLError("Job URL must resolve to a public internet host.")
+
+    try:
+        literal_address = ipaddress.ip_address(hostname.split("%", 1)[0])
+    except ValueError:
+        literal_address = None
+    if literal_address is not None:
+        _public_ip_or_raise(str(literal_address), hostname=hostname)
+        return url
+    if not resolve_dns:
+        return url
+
+    resolver_fn = resolver or socket.getaddrinfo
+    try:
+        address_info = resolver_fn(hostname, port, type=socket.SOCK_STREAM)
+    except (OSError, socket.gaierror) as exc:
+        raise UnsafeJobURLError("Job URL hostname could not be resolved safely.") from exc
+    if not address_info:
+        raise UnsafeJobURLError("Job URL hostname did not resolve to an address.")
+    for result in address_info:
+        try:
+            resolved_address = result[4][0]
+        except (IndexError, TypeError) as exc:
+            raise UnsafeJobURLError("Job URL hostname returned an invalid DNS result.") from exc
+        _public_ip_or_raise(str(resolved_address), hostname=hostname)
+    return url
+
+
+def redact_url_for_log(value: str | None) -> str:
+    """Keep only the origin plus a path fingerprint; drop credentials, query, and fragment."""
+    if not value:
+        return "<unknown>"
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname or "<invalid-host>"
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        port = parsed.port
+        default_port = 443 if parsed.scheme.lower() == "https" else 80
+        netloc = f"{hostname}:{port}" if port and port != default_port else hostname
+        path = parsed.path or "/"
+        if path != "/":
+            path_digest = hashlib.sha256(path.encode("utf-8", errors="replace")).hexdigest()[:12]
+            path = f"/<path-redacted-{path_digest}>"
+        return urlunsplit((parsed.scheme.lower(), netloc, path, "", ""))
+    except ValueError:
+        return "<invalid-url>"
 
 
 def build_answer_sheet(profile: Profile, user: User | None = None) -> dict[str, Any]:
@@ -391,24 +511,52 @@ def build_agent_messages(
 
 
 def redact_messages_for_log(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A JSON-loggable copy of chat messages with any embedded image data replaced by a short
-    placeholder. The base64 payload can be hundreds of KB and is useless as text in a log file;
-    everything else - the full text prompt, unmodified - is kept so the exact input is fully
-    inspectable after the fact."""
-    redacted = []
+    """Return diagnostic message metadata without persisting applicant or page-form PII."""
+    redacted: list[dict[str, Any]] = []
     for message in messages:
         content = message.get("content")
+        role = message.get("role")
+        # The system prompt is static source code and contains no applicant data. User/assistant
+        # text may contain the entire profile or live form values and is never written verbatim.
+        if role == "system" and isinstance(content, str):
+            redacted.append({**message, "content": content})
+            continue
         if isinstance(content, list):
             new_parts = []
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "image_url":
                     url = (part.get("image_url") or {}).get("url", "")
-                    new_parts.append({"type": "image_url", "image_url": f"<redacted, {len(url)} chars>"})
+                    new_parts.append(
+                        {"type": "image_url", "image_url": {"url": _redacted_text_summary(url, "image")}}
+                    )
+                elif isinstance(part, dict) and part.get("type") == "text":
+                    new_parts.append(
+                        {
+                            "type": "text",
+                            "text": _redacted_text_summary(str(part.get("text") or ""), "user prompt"),
+                        }
+                    )
                 else:
-                    new_parts.append(part)
+                    new_parts.append({"type": "redacted", "content": "<unsupported message part redacted>"})
             redacted.append({**message, "content": new_parts})
         else:
-            redacted.append(message)
+            redacted.append({**message, "content": _redacted_text_summary(str(content or ""), f"{role or 'message'}")})
+    return redacted
+
+
+def _redacted_text_summary(value: str, label: str) -> str:
+    digest = hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"<{label} redacted; chars={len(value)}; sha256={digest}>"
+
+
+def _redact_action_for_log(action: dict[str, Any] | None) -> dict[str, Any] | None:
+    if action is None:
+        return None
+    safe_keys = {"action", "index", "submit_index", "profile_field"}
+    redacted = {key: value for key, value in action.items() if key in safe_keys}
+    for sensitive_key in ("value", "reason", "reasoning"):
+        if action.get(sensitive_key) not in (None, ""):
+            redacted[f"has_{sensitive_key}"] = True
     return redacted
 
 
@@ -423,24 +571,24 @@ def record_llm_exchange(
     parsed_action: dict[str, Any] | None,
     parse_error: str | None,
 ) -> None:
-    """Appends one full, untruncated request/response record to a local JSONL debug log. This is
-    the file to read (not the console) to see the *exact* prompt a step was given and what the
-    model actually answered - the console log only carries a truncated summary meant for live
-    tailing, not after-the-fact inspection."""
+    """Append PII-minimized request/response metadata to a local, owner-readable JSONL log."""
     entry = {
         "ts": dt.datetime.now(dt.UTC).isoformat(),
         "application_id": application_id,
         "model": model,
         "duration_s": round(duration_s, 2),
         "messages": redact_messages_for_log(messages),
-        "raw_response": raw_response,
-        "parsed_action": parsed_action,
-        "parse_error": parse_error,
+        "raw_response": _redacted_text_summary(raw_response, "model response"),
+        "parsed_action": _redact_action_for_log(parsed_action),
+        "parse_error": _redacted_text_summary(parse_error, "parse error") if parse_error else None,
     }
     try:
         path = Path(log_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags, 0o600)
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, ensure_ascii=True, default=str) + "\n")
     except OSError as exc:  # noqa: BLE001 - logging must never break the actual session
         LOGGER.warning("job_applier_llm_log_write_failed error=%s", exc)
@@ -478,17 +626,67 @@ def parse_agent_action(raw_content: str) -> dict[str, Any]:
 
 _APPLY_LABEL_RE = re.compile(r"\bapply\b", re.IGNORECASE)
 _ALREADY_APPLIED_RE = re.compile(r"\bapplied\b", re.IGNORECASE)
+_FINAL_SUBMIT_LABEL_RE = re.compile(
+    r"\bsubmit\b|\bsend\s+(?:my\s+)?application\b|\b(?:complete|finish|finali[sz]e)\s+(?:my\s+)?application\b",
+    re.IGNORECASE,
+)
+
+
+def is_submit_like_element(element: dict[str, Any] | None, page_state: dict[str, Any] | None = None) -> bool:
+    """Conservatively identify controls that can perform the final form submission.
+
+    Captured DOM semantics take priority. Labels are a backstop for custom ATS widgets whose
+    JavaScript submits a form without exposing native button semantics.
+    """
+    if not element:
+        return False
+    tag = str(element.get("tag") or "").lower()
+    element_type = str(element.get("effectiveType") or element.get("type") or "").lower()
+    label = str(element.get("label") or "").strip()
+    name = str(element.get("name") or "").strip().lower()
+    if element.get("isSubmitControl"):
+        return True
+    if (
+        tag in {"button", "input"}
+        and element_type in {"submit", "image"}
+        and (element.get("insideForm") or element.get("isSubmitControl"))
+    ):
+        return True
+    if name == "submit" or _FINAL_SUBMIT_LABEL_RE.search(label):
+        return True
+    has_form_fields = any(
+        candidate.get("tag") in {"input", "select", "textarea"}
+        for candidate in (page_state or {}).get("elements") or []
+    )
+    return bool(
+        _APPLY_LABEL_RE.search(label)
+        and (element.get("insideForm") or has_form_fields)
+    )
+
+
+def _element_fingerprint(element: dict[str, Any] | None) -> str:
+    if not element:
+        return ""
+    keys = (
+        "index",
+        "tag",
+        "type",
+        "effectiveType",
+        "name",
+        "label",
+        "href",
+        "insideForm",
+        "isSubmitControl",
+    )
+    return json.dumps([element.get(key) for key in keys], ensure_ascii=True, default=str)
 
 
 def find_unique_apply_button(page_state: dict[str, Any]) -> int | None:
-    """If exactly one clickable element is unambiguously an 'Apply' call-to-action, return its
-    index so the caller can click it directly - skipping the LLM for this one decision.
+    """Return a unique *non-submit* Apply entry CTA that is safe to click automatically.
 
-    Clicking 'the button that says Apply' shouldn't need a model's judgment call, and a small
-    local model is exactly the wrong tool for even this simple a decision when the page is busy.
-    But this only fires on a *unique* match: a job search/listing page can show one Apply button
-    per card in a whole scrollable list, and guessing among those would risk applying to the
-    wrong job - that ambiguous case is left to the LLM (or a human) on purpose.
+    An Apply control on a page containing a form is potentially the final submit control and must
+    go through the confirmation state machine. This shortcut is therefore limited to a unique CTA
+    outside an application form, such as the button that opens the form from a job detail page.
     """
     candidates = [
         element
@@ -497,6 +695,7 @@ def find_unique_apply_button(page_state: dict[str, Any]) -> int | None:
         and (label := (element.get("label") or "").strip())
         and _APPLY_LABEL_RE.search(label)
         and not _ALREADY_APPLIED_RE.search(label)
+        and not is_submit_like_element(element, page_state)
     ]
     if len(candidates) == 1:
         return candidates[0].get("index")
@@ -727,12 +926,26 @@ def build_profile_field_lookup(answer_sheet: dict[str, Any]) -> dict[str, str]:
 
 
 @dataclass
+class SubmitAuthorization:
+    application_id: str
+    token: str
+    page_url: str
+    page_signature: str
+    element_index: int
+    element_fingerprint: str
+    expires_at_monotonic: float
+    used: bool = False
+
+
+@dataclass
 class ApplierSession:
     application_id: str
     task: asyncio.Task | None = None
     context: Any = None
     human_event: asyncio.Event = field(default_factory=asyncio.Event)
     submit_event: asyncio.Event = field(default_factory=asyncio.Event)
+    pending_submit: SubmitAuthorization | None = None
+    confirmed_submit_token: str | None = None
     cancelled: bool = False
 
 
@@ -741,6 +954,67 @@ _SESSIONS: dict[str, ApplierSession] = {}
 
 def get_active_session(application_id: str) -> ApplierSession | None:
     return _SESSIONS.get(application_id)
+
+
+def _issue_submit_confirmation(
+    applier_session: ApplierSession,
+    page_state: dict[str, Any],
+    submit_index: int,
+    *,
+    ttl_seconds: float = SUBMIT_CONFIRMATION_TTL_S,
+) -> SubmitAuthorization:
+    element = _find_element(page_state, submit_index)
+    if not is_submit_like_element(element, page_state):
+        raise ActionExecutionError("Refused to request confirmation for a control that is not a submit control.")
+    authorization = SubmitAuthorization(
+        application_id=applier_session.application_id,
+        token=secrets.token_urlsafe(32),
+        page_url=str(page_state.get("url") or ""),
+        page_signature=_page_signature(page_state),
+        element_index=submit_index,
+        element_fingerprint=_element_fingerprint(element),
+        expires_at_monotonic=time.monotonic() + ttl_seconds,
+    )
+    applier_session.pending_submit = authorization
+    applier_session.confirmed_submit_token = None
+    return authorization
+
+
+def _consume_submit_confirmation(
+    applier_session: ApplierSession,
+    page_state: dict[str, Any],
+    submit_index: int,
+) -> SubmitAuthorization:
+    authorization = applier_session.pending_submit
+    confirmed_token = applier_session.confirmed_submit_token
+    # Consume server-side state before the browser click. A failed/stale click must be confirmed
+    # again instead of reusing an approval for a potentially changed DOM.
+    applier_session.pending_submit = None
+    applier_session.confirmed_submit_token = None
+    if authorization is None or confirmed_token is None:
+        raise ActionExecutionError("Submit click requires a fresh human confirmation.")
+    if not secrets.compare_digest(authorization.token, confirmed_token):
+        raise ActionExecutionError("Submit confirmation token did not match the pending submission.")
+    if time.monotonic() > authorization.expires_at_monotonic:
+        raise ActionExecutionError("Submit confirmation expired before it could be used.")
+    element = _find_element(page_state, submit_index)
+    if (
+        authorization.application_id != applier_session.application_id
+        or authorization.element_index != submit_index
+        or authorization.page_url != str(page_state.get("url") or "")
+        or authorization.page_signature != _page_signature(page_state)
+        or authorization.element_fingerprint != _element_fingerprint(element)
+        or not is_submit_like_element(element, page_state)
+    ):
+        raise ActionExecutionError("The page or submit control changed after confirmation; confirmation is required again.")
+    return authorization
+
+
+def browser_profile_path(settings: Settings, *, user_id: str | None, profile_id: str) -> Path:
+    """Return an owner-isolated persistent Chromium profile path without exposing IDs on disk."""
+    principal = f"user:{user_id}" if user_id else f"profile:{profile_id}"
+    principal_hash = hashlib.sha256(principal.encode("utf-8")).hexdigest()[:24]
+    return Path(settings.job_applier_user_data_dir) / f"principal-{principal_hash}"
 
 
 def _now() -> dt.datetime:
@@ -803,6 +1077,7 @@ def start_application(
     job_url: str,
     document_id: str | None = None,
 ) -> JobApplication:
+    validated_job_url = validate_job_url(job_url)
     try:
         import playwright  # noqa: F401
     except ImportError as exc:
@@ -810,21 +1085,27 @@ def start_application(
             'Playwright is not installed. Run `pip install -e ".[job-applier]"` then `playwright install chromium`.'
         ) from exc
 
-    existing = db_session.scalar(
-        select(JobApplication).where(
+    if profile.user_id:
+        existing_query = (
+            select(JobApplication)
+            .join(Profile, JobApplication.profile_id == Profile.id)
+            .where(Profile.user_id == profile.user_id, JobApplication.status.in_(ACTIVE_STATUSES))
+        )
+    else:
+        existing_query = select(JobApplication).where(
             JobApplication.profile_id == profile.id,
             JobApplication.status.in_(ACTIVE_STATUSES),
         )
-    )
+    existing = db_session.scalar(existing_query)
     if existing is not None:
-        raise ValueError("This profile already has a job application in progress.")
+        raise ValueError("This user already has a job application in progress.")
 
     resume_document = resolve_resume_document(db_session, profile, document_id)
 
     application = JobApplication(
         profile_id=profile.id,
         document_id=resume_document.id if resume_document else None,
-        job_url=job_url,
+        job_url=validated_job_url,
         status="pending",
     )
     db_session.add(application)
@@ -839,7 +1120,7 @@ def start_application(
             settings,
             application_id=application.id,
             profile_id=profile.id,
-            job_url=job_url,
+            job_url=validated_job_url,
             resume_path=resume_document.storage_path if resume_document else None,
         )
     )
@@ -857,6 +1138,16 @@ def confirm_submit(application_id: str) -> None:
     applier_session = _SESSIONS.get(application_id)
     if applier_session is None:
         raise ValueError("No active browser session for this application.")
+    authorization = applier_session.pending_submit
+    if authorization is None:
+        raise ValueError("No submit control is currently awaiting confirmation.")
+    if time.monotonic() > authorization.expires_at_monotonic:
+        applier_session.pending_submit = None
+        applier_session.confirmed_submit_token = None
+        raise ValueError("Submit confirmation expired; inspect the current page and try again.")
+    if applier_session.confirmed_submit_token is not None:
+        raise ValueError("This submit action has already been confirmed.")
+    applier_session.confirmed_submit_token = authorization.token
     applier_session.submit_event.set()
 
 
@@ -864,11 +1155,54 @@ def cancel_application(db_session: Session, application: JobApplication) -> None
     applier_session = _SESSIONS.get(application.id)
     if applier_session is not None:
         applier_session.cancelled = True
+        applier_session.pending_submit = None
+        applier_session.confirmed_submit_token = None
         applier_session.human_event.set()
         applier_session.submit_event.set()
         if applier_session.task is not None:
             applier_session.task.cancel()
     _set_status(db_session, application, "cancelled")
+
+
+async def _validate_navigation_destination(url: str) -> str:
+    if url == "about:blank":
+        return url
+    return await asyncio.to_thread(validate_job_url, url)
+
+
+async def _install_navigation_guard(context: Any) -> None:
+    """Block unsafe navigation, redirect, and subresource destinations before they are fetched."""
+    validated_asset_origins: dict[tuple[str, str, int | None], float] = {}
+
+    async def guard(route: Any, request: Any) -> None:
+        try:
+            request_url = str(request.url)
+            if request_url != "about:blank":
+                # Cheap checks (scheme, credentials, literal private IPs) are never cached.
+                validate_job_url(request_url, resolve_dns=False)
+            navigation_marker = getattr(request, "is_navigation_request", False)
+            is_navigation = navigation_marker() if callable(navigation_marker) else bool(navigation_marker)
+            parsed = urlsplit(request_url)
+            origin_key = (parsed.scheme.lower(), parsed.hostname or "", parsed.port)
+            if not is_navigation and validated_asset_origins.get(origin_key, 0.0) > time.monotonic():
+                await route.continue_()
+                return
+            await _validate_navigation_destination(request.url)
+            if not is_navigation:
+                # Avoid a DNS lookup per image/script while keeping every navigation and redirect
+                # freshly resolved. Structural/literal-IP validation still runs on every request.
+                validated_asset_origins[origin_key] = time.monotonic() + 30.0
+        except UnsafeJobURLError as exc:
+            LOGGER.warning(
+                "job_applier_navigation_blocked url=%s reason=%s",
+                redact_url_for_log(request.url),
+                exc,
+            )
+            await route.abort("blockedbyclient")
+            return
+        await route.continue_()
+
+    await context.route("**/*", guard)
 
 
 async def _capture_page_state(page: Any) -> dict[str, Any]:
@@ -877,12 +1211,12 @@ async def _capture_page_state(page: Any) -> dict[str, Any]:
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - e.g. "execution context was destroyed" mid-navigation
-        LOGGER.debug("job_applier_capture_failed error=%s", exc)
+        LOGGER.debug("job_applier_capture_failed error_type=%s", exc.__class__.__name__)
         return {
             "url": getattr(page, "url", None),
             "title": None,
             "elements": [],
-            "capture_error": str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__,
+            "capture_error": f"Page capture failed ({exc.__class__.__name__}).",
         }
 
 
@@ -897,7 +1231,7 @@ async def _capture_screenshot(page: Any) -> str | None:
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - non-fatal, vision is a bonus signal not a dependency
-        LOGGER.debug("job_applier_screenshot_failed error=%s", exc)
+        LOGGER.debug("job_applier_screenshot_failed error_type=%s", exc.__class__.__name__)
         return None
     return base64.b64encode(screenshot_bytes).decode("ascii")
 
@@ -936,6 +1270,19 @@ _ELEMENT_KIND_SCRIPT = (
     "isEditable: el.isContentEditable, "
     "role: el.getAttribute('role'), "
     "isNavigationLink: el.tagName.toLowerCase() === 'a' && !!el.getAttribute('href')"
+    "})"
+)
+_SUBMIT_KIND_SCRIPT = (
+    "el => ({"
+    "tag: el.tagName.toLowerCase(), "
+    "type: el.getAttribute('type'), "
+    "effectiveType: 'type' in el ? el.type : null, "
+    "name: el.getAttribute('name'), "
+    "insideForm: !!el.closest('form'), "
+    "isSubmitControl: !!el.form && ("
+    "(el.tagName.toLowerCase() === 'button' && el.type === 'submit') || "
+    "(el.tagName.toLowerCase() === 'input' && ['submit', 'image'].includes(el.type))"
+    ")"
     "})"
 )
 _EDITABLE_ROLES = {"textbox", "combobox", "searchbox", "spinbutton", "listbox"}
@@ -1010,9 +1357,9 @@ def reject_fill_reason(existing_value: str | None, new_value: str) -> str | None
     existing = (existing_value or "").strip()
     new = (new_value or "").strip()
     if existing and new and existing != new:
-        return f"it already has a value ({existing!r}) that differs from the requested {new!r}"
+        return "it already has a different non-empty value"
     if new and _PLACEHOLDER_VALUE_RE.search(new):
-        return f"the value {new!r} looks like a fabricated placeholder, not real profile data"
+        return "the requested value looks like a fabricated placeholder, not real profile data"
     return None
 
 
@@ -1055,15 +1402,49 @@ def reasoning_mentions_target(reasoning: str | None, element_label: str | None) 
 
 
 def _with_model_reasoning(detail: str, action: dict[str, Any]) -> str:
-    """Append the model's stated reasoning (if any) to a log detail string, so a stuck or
-    misbehaving session can be diagnosed from *why* the model thought an action was right, not
-    just what it did."""
+    """Record that reasoning existed without persisting content that may repeat applicant PII."""
     reasoning = (action.get("reasoning") or "").strip()
-    return f"{detail} (reasoning: {reasoning})" if reasoning else detail
+    return f"{detail} (model supplied reasoning)" if reasoning else detail
+
+
+async def _live_submit_semantics(locator: Any) -> dict[str, Any]:
+    try:
+        result = await locator.evaluate(_SUBMIT_KIND_SCRIPT, timeout=ACTION_TIMEOUT_MS)
+    except Exception:  # noqa: BLE001 - captured DOM metadata remains a conservative fallback
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+def _authorize_submit_click(
+    authorization: SubmitAuthorization | None,
+    page_state: dict[str, Any] | None,
+    index: int | None,
+) -> None:
+    if authorization is None:
+        raise ActionExecutionError("Refused to click a submit control without fresh human confirmation.")
+    if authorization.used:
+        raise ActionExecutionError("Refused to reuse a submit confirmation.")
+    if time.monotonic() > authorization.expires_at_monotonic:
+        raise ActionExecutionError("Submit confirmation expired before the click.")
+    element = _find_element(page_state, index)
+    if (
+        index is None
+        or authorization.element_index != index
+        or authorization.page_url != str((page_state or {}).get("url") or "")
+        or authorization.page_signature != _page_signature(page_state or {})
+        or authorization.element_fingerprint != _element_fingerprint(element)
+    ):
+        raise ActionExecutionError("Refused submit because the confirmed page or control changed.")
+    authorization.used = True
 
 
 async def _execute_action(
-    page: Any, action: dict[str, Any], resume_path: str | None, page_state: dict[str, Any] | None = None
+    page: Any,
+    action: dict[str, Any],
+    resume_path: str | None,
+    page_state: dict[str, Any] | None = None,
+    *,
+    submit_authorization: SubmitAuthorization | None = None,
 ) -> str:
     index = action.get("index")
     locator = page.locator(f'[data-ja-idx="{index}"]')
@@ -1077,7 +1458,7 @@ async def _execute_action(
     if not reasoning_mentions_target(action.get("reasoning"), target_label):
         raise ActionExecutionError(
             f"Refused to {requested_kind} {description}: the stated reasoning doesn't seem to be "
-            f"about this element (reasoning: {(action.get('reasoning') or '').strip()!r})"
+            "about this element."
         )
 
     if requested_kind in {"fill", "select"}:
@@ -1090,12 +1471,21 @@ async def _execute_action(
         kind = await _coerce_to_fillable_action(locator, requested_kind)
         corrected_note = "" if kind == requested_kind else f" (was asked to {requested_kind}, clicked instead)"
 
+        if kind == "click":
+            captured_element = _find_element(page_state, index) or {}
+            live_element = {**captured_element, **(await _live_submit_semantics(locator))}
+            if is_submit_like_element(live_element, page_state):
+                _authorize_submit_click(submit_authorization, page_state, index)
+            href = captured_element.get("href")
+            if href:
+                await _validate_navigation_destination(str(href))
+
         if kind == "fill":
             await locator.fill(str(action.get("value") or ""), timeout=ACTION_TIMEOUT_MS)
-            return f"Filled {description} with {action.get('value')!r}"
+            return f"Filled {description} with an approved value"
         if kind == "select":
             await locator.select_option(label=str(action.get("value") or ""), timeout=ACTION_TIMEOUT_MS)
-            return f"Selected {action.get('value')!r} on {description}"
+            return f"Selected an approved option on {description}"
         if kind == "click":
             await locator.click(timeout=ACTION_TIMEOUT_MS)
             return f"Clicked {description}{corrected_note}"
@@ -1105,17 +1495,43 @@ async def _execute_action(
         return f"Uploaded resume to {description}"
     except asyncio.CancelledError:
         raise
+    except ActionExecutionError:
+        # Policy refusals (including submit-token checks) are deliberate and
+        # safe to surface to the control loop. Do not erase their reason under
+        # the generic browser/DOM failure wrapper below.
+        raise
+    except UnsafeJobURLError as exc:
+        # Preserve the controlled SSRF refusal while keeping the executor's
+        # public exception contract consistent.
+        raise ActionExecutionError(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - stale/missing element, detached frame, etc.
-        detail = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
-        raise ActionExecutionError(f"Could not {requested_kind} {description}: {detail[:200]}") from exc
+        LOGGER.debug(
+            "job_applier_action_failed action=%s error_type=%s",
+            requested_kind,
+            exc.__class__.__name__,
+        )
+        raise ActionExecutionError(
+            f"Could not {requested_kind} {description} ({exc.__class__.__name__})."
+        ) from exc
 
 
 async def _execute_with_progress_check(
-    page: Any, action: dict[str, Any], resume_path: str | None, before_state: dict[str, Any]
+    page: Any,
+    action: dict[str, Any],
+    resume_path: str | None,
+    before_state: dict[str, Any],
+    *,
+    submit_authorization: SubmitAuthorization | None = None,
 ) -> tuple[str, bool]:
     """Runs the action and reports whether the page visibly changed afterward. Raises
     ActionExecutionError exactly as _execute_action does - the caller handles that."""
-    detail = await _execute_action(page, action, resume_path, before_state)
+    detail = await _execute_action(
+        page,
+        action,
+        resume_path,
+        before_state,
+        submit_authorization=submit_authorization,
+    )
     after_state = await _capture_page_state(page)
     changed = _page_signature(after_state) != _page_signature(before_state)
     return detail, changed
@@ -1155,6 +1571,7 @@ async def _run_session(
         if application is None or profile is None:
             return
         answer_sheet = build_answer_sheet(profile)
+        profile_owner_id = profile.user_id
         _set_status(db_session, application, "running")
 
     profile_field_lookup = build_profile_field_lookup(answer_sheet)
@@ -1162,17 +1579,30 @@ async def _run_session(
     # A vision model has to be the one interpreting the image, so it takes priority whenever set.
     model = settings.job_applier_vision_model or settings.job_applier_model or settings.openai_model
     vision_enabled = bool(settings.job_applier_vision_model)
+    chromium_profile_dir = browser_profile_path(
+        settings,
+        user_id=profile_owner_id,
+        profile_id=profile_id,
+    )
+    chromium_profile_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        chromium_profile_dir.chmod(0o700)
+    except OSError:
+        pass
 
     try:
         async with async_playwright() as playwright_instance:
             context = await playwright_instance.chromium.launch_persistent_context(
-                settings.job_applier_user_data_dir,
+                str(chromium_profile_dir),
                 headless=settings.job_applier_headless,
             )
             applier_session.context = context
             try:
+                await _install_navigation_guard(context)
                 page = await context.new_page()
+                await _validate_navigation_destination(job_url)
                 await page.goto(job_url)
+                await _validate_navigation_destination(str(page.url))
 
                 consecutive_failures = 0
                 recent_signatures: list[str] = []
@@ -1188,9 +1618,15 @@ async def _run_session(
                             await page.wait_for_load_state("domcontentloaded", timeout=5000)
                         except Exception:  # noqa: BLE001 - best-effort settle before reading it
                             pass
+                        await _validate_navigation_destination(str(page.url))
                         with session_scope() as db_session:
                             application = db_session.get(JobApplication, application_id)
-                            _log_step(db_session, application, "tab_switch", f"Following new tab: {page.url}")
+                            _log_step(
+                                db_session,
+                                application,
+                                "tab_switch",
+                                f"Following new tab: {redact_url_for_log(str(page.url))}",
+                            )
                         consecutive_failures = 0
                         recent_signatures.clear()
 
@@ -1208,6 +1644,7 @@ async def _run_session(
                         recent_signatures.clear()
                         continue
 
+                    await _validate_navigation_destination(str(page.url))
                     page_state = await _capture_page_state(page)
                     if page_state.get("capture_error"):
                         # The page is almost certainly mid-navigation (common between Workday's
@@ -1328,7 +1765,7 @@ async def _run_session(
                         "screenshot=%s",
                         application_id,
                         model,
-                        page_state.get("url"),
+                        redact_url_for_log(str(page_state.get("url") or "")),
                         len(page_state.get("elements") or []),
                         bool(screenshot_base64),
                     )
@@ -1356,10 +1793,10 @@ async def _run_session(
                     except Exception as exc:  # noqa: BLE001 - a hung/failed request must not block forever
                         llm_duration_s = time.monotonic() - llm_started_at
                         LOGGER.warning(
-                            "job_applier_llm_request_failed application_id=%s duration_s=%.1f error=%s",
+                            "job_applier_llm_request_failed application_id=%s duration_s=%.1f error_type=%s",
                             application_id,
                             llm_duration_s,
-                            exc,
+                            exc.__class__.__name__,
                         )
                         record_llm_exchange(
                             settings.job_applier_llm_log_path,
@@ -1369,7 +1806,7 @@ async def _run_session(
                             raw_response="",
                             duration_s=llm_duration_s,
                             parsed_action=None,
-                            parse_error=f"request failed: {exc}",
+                            parse_error=f"request failed: {exc.__class__.__name__}",
                         )
                         with session_scope() as db_session:
                             application = db_session.get(JobApplication, application_id)
@@ -1377,7 +1814,8 @@ async def _run_session(
                                 db_session,
                                 application,
                                 "error",
-                                f"Model request failed or timed out after {llm_duration_s:.0f}s: {exc}",
+                                f"Model request failed or timed out after {llm_duration_s:.0f}s "
+                                f"({exc.__class__.__name__}).",
                             )
                         consecutive_failures += 1
                         continue
@@ -1385,10 +1823,11 @@ async def _run_session(
                     content = response.choices[0].message.content or "{}"
 
                     LOGGER.info(
-                        "job_applier_llm_response application_id=%s duration_s=%.1f content=%s",
+                        "job_applier_llm_response application_id=%s duration_s=%.1f chars=%d sha256=%s",
                         application_id,
                         llm_duration_s,
-                        content[:4000],
+                        len(content),
+                        hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:16],
                     )
 
                     action: dict[str, Any] | None
@@ -1400,10 +1839,8 @@ async def _run_session(
                         action = None
                         parse_error_text = str(exc)
 
-                    # The full, untruncated exchange - exact prompt in, exact response out -
-                    # always goes to the JSONL debug log regardless of whether parsing
-                    # succeeded, since a malformed response is exactly the case most worth
-                    # being able to inspect afterward.
+                    # Store only sizes/hashes and non-sensitive action metadata. The prompt and
+                    # raw model content can contain the applicant's full profile and form values.
                     record_llm_exchange(
                         settings.job_applier_llm_log_path,
                         application_id=application_id,
@@ -1417,10 +1854,10 @@ async def _run_session(
 
                     if action is None:
                         LOGGER.warning(
-                            "job_applier_action_parse_failed application_id=%s error=%s raw=%s",
+                            "job_applier_action_parse_failed application_id=%s error=%s response_sha256=%s",
                             application_id,
                             parse_error_text,
-                            content[:4000],
+                            hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:16],
                         )
                         with session_scope() as db_session:
                             application = db_session.get(JobApplication, application_id)
@@ -1479,6 +1916,21 @@ async def _run_session(
                             consecutive_failures += 1
                             continue
 
+                        applier_session.submit_event.clear()
+                        try:
+                            pending_submit = _issue_submit_confirmation(
+                                applier_session,
+                                page_state,
+                                action["submit_index"],
+                                ttl_seconds=float(settings.job_applier_submit_confirmation_ttl_seconds),
+                            )
+                        except ActionExecutionError as exc:
+                            with session_scope() as db_session:
+                                application = db_session.get(JobApplication, application_id)
+                                _log_step(db_session, application, "error", str(exc))
+                            consecutive_failures += 1
+                            continue
+
                         with session_scope() as db_session:
                             application = db_session.get(JobApplication, application_id)
                             _log_step(
@@ -1491,19 +1943,46 @@ async def _run_session(
                                 ),
                             )
                             _set_status(db_session, application, "awaiting_submit_confirmation")
-                        applier_session.submit_event.clear()
-                        await applier_session.submit_event.wait()
+                        try:
+                            remaining_seconds = max(0.0, pending_submit.expires_at_monotonic - time.monotonic())
+                            await asyncio.wait_for(applier_session.submit_event.wait(), timeout=remaining_seconds)
+                        except TimeoutError:
+                            applier_session.pending_submit = None
+                            applier_session.confirmed_submit_token = None
+                            with session_scope() as db_session:
+                                application = db_session.get(JobApplication, application_id)
+                                _log_step(
+                                    db_session,
+                                    application,
+                                    "confirmation_expired",
+                                    "Submit confirmation expired; the current page must be reviewed again.",
+                                )
+                                _set_status(db_session, application, "running")
+                            consecutive_failures += 1
+                            continue
                         if applier_session.cancelled:
                             break
-                        with session_scope() as db_session:
-                            application = db_session.get(JobApplication, application_id)
-                            _log_step(db_session, application, "submit_confirmed", "Human approved submission.")
                         try:
+                            await _validate_navigation_destination(str(page.url))
+                            fresh_page_state = strip_flow_exit_elements(await _capture_page_state(page))
+                            if fresh_page_state.get("capture_error"):
+                                raise ActionExecutionError(
+                                    "Could not recapture the page after confirmation; confirmation is required again."
+                                )
+                            submit_authorization = _consume_submit_confirmation(
+                                applier_session,
+                                fresh_page_state,
+                                action["submit_index"],
+                            )
+                            with session_scope() as db_session:
+                                application = db_session.get(JobApplication, application_id)
+                                _log_step(db_session, application, "submit_confirmed", "Human approved submission.")
                             detail, changed = await _execute_with_progress_check(
                                 page,
                                 {"action": "click", "index": action["submit_index"]},
                                 resume_path,
-                                page_state,
+                                fresh_page_state,
+                                submit_authorization=submit_authorization,
                             )
                         except ActionExecutionError as exc:
                             with session_scope() as db_session:
@@ -1568,6 +2047,13 @@ async def _run_session(
         with session_scope() as db_session:
             application = db_session.get(JobApplication, application_id)
             if application is not None and application.status not in {"cancelled", "submitted"}:
-                _set_status(db_session, application, "failed", error_message=str(exc))
+                _set_status(
+                    db_session,
+                    application,
+                    "failed",
+                    error_message="The browser automation session failed. Start a new application.",
+                )
     finally:
+        applier_session.pending_submit = None
+        applier_session.confirmed_submit_token = None
         _SESSIONS.pop(application_id, None)

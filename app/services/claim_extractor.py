@@ -152,15 +152,21 @@ def llm_claim_extraction(retrieved_chunks: list[RetrievedChunk], settings: Setti
     for claim in claims:
         support_chunk_ids = [chunk_id for chunk_id in claim.get("support_chunk_ids", []) if chunk_id in valid_chunk_ids]
         text = (claim.get("text") or "").strip()
-        if not text:
+        # A claim without a model-selected, valid citation is ungrounded.  Never
+        # fabricate provenance by attaching an arbitrary first chunk.
+        if not text or not support_chunk_ids:
             continue
+        try:
+            confidence = float(claim.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
         cleaned.append(
             {
-                "text": text,
+                "text": text[:220],
                 "category": claim.get("category") or infer_category(text),
                 "skills": list(dict.fromkeys(claim.get("skills") or extract_skills(text))),
-                "confidence": float(claim.get("confidence") or 0.7),
-                "support_chunk_ids": support_chunk_ids or [retrieved_chunks[0].chunk.id],
+                "confidence": max(0.0, min(1.0, confidence)),
+                "support_chunk_ids": support_chunk_ids,
                 "rationale": claim.get("rationale") or "LLM extraction from retrieved evidence chunks.",
             }
         )
@@ -242,7 +248,9 @@ def extract_claims_for_document(
         saved_claims.append(claim)
         existing_claims.append(claim)
 
-    session.commit()
+    # The route/service orchestrator owns the transaction so document, chunks,
+    # claims, structured memory, and the staged upload commit atomically.
+    session.flush()
     for claim in saved_claims:
         session.refresh(claim)
 
