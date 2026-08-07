@@ -4,7 +4,7 @@ from difflib import SequenceMatcher
 
 TOKEN_PATTERN = re.compile(r"[a-zA-Z0-9+#._-]+")
 METRIC_PATTERN = re.compile(
-    r"\b(?:\d[\d,]*(?:\.\d+)?\+?\s?(?:%|percent|pages?|users?|docs?|documents?|hours?|days?|weeks?|months?|years?|x|ms|s))\b",
+    r"\b(?:\d[\d,]*(?:\.\d+)?\+?\s?(?:%|percent|pages?|users?|docs?|documents?|hours?|days?|weeks?|months?|years?|x|ms|s))(?=\s|[.,;:!?)]|$)",
     flags=re.IGNORECASE,
 )
 ROLE_PATTERN = re.compile(
@@ -41,6 +41,8 @@ ACTION_VERBS = {
     "automated",
     "deployed",
     "improved",
+    "reduced",
+    "increased",
     "managed",
     "integrated",
     "trained",
@@ -238,23 +240,44 @@ def assess_claim_evidence(
     skills: list[str],
 ) -> dict:
     support_chunks = len(supporting_chunks)
-    support_chars = sum(len(chunk.get("text", "")) for chunk in supporting_chunks)
+    support_text = "\n".join(str(chunk.get("text", "")) for chunk in supporting_chunks)
+    support_chars = len(support_text)
     quantified = bool(re.search(r"\d", claim_text))
     action_signal = any(verb in claim_text.lower() for verb in ACTION_VERBS)
     metric_entities = extract_metrics(claim_text)
 
-    score = 32.0
-    score += min(18.0, support_chunks * 8.0)
-    score += min(16.0, len(skills) * 4.0)
-    if quantified:
-        score += 12.0
-    if action_signal:
-        score += 8.0
-    if support_chars >= 220:
-        score += 8.0
-    if metric_entities:
-        score += 4.0
-    score += min(8.0, confidence * 10.0)
+    claim_tokens = {
+        token for token in tokenize(claim_text) if token not in STOPWORDS and len(token) >= 3
+    }
+    support_tokens = set(tokenize(support_text))
+    token_overlap = claim_tokens & support_tokens
+    lexical_coverage = len(token_overlap) / len(claim_tokens) if claim_tokens else 0.0
+    normalized_support = normalize_claim(support_text)
+    unsupported_metrics = [
+        metric for metric in metric_entities if normalize_claim(metric) not in normalized_support
+    ]
+    supported_skills = [
+        skill for skill in skills if normalize_claim(skill) and normalize_claim(skill) in normalized_support
+    ]
+    skill_coverage = len(supported_skills) / len(skills) if skills else 1.0
+
+    if support_chunks == 0 or support_chars == 0:
+        score = 0.0
+    else:
+        score = lexical_coverage * 65.0
+        score += min(10.0, support_chunks * 3.0)
+        score += skill_coverage * 10.0
+        score += max(0.0, min(1.0, confidence)) * 5.0
+        if action_signal and any(verb in support_text.lower() for verb in ACTION_VERBS):
+            score += 5.0
+        if quantified and not unsupported_metrics:
+            score += 5.0
+        if unsupported_metrics:
+            score = min(score, 35.0)
+        if lexical_coverage < 0.25:
+            score = min(score, 30.0)
+        elif lexical_coverage < 0.5:
+            score = min(score, 55.0)
     score = round(min(score, 98.0), 1)
 
     if score >= 80:
@@ -280,4 +303,6 @@ def assess_claim_evidence(
         "metric_entities": metric_entities,
         "action_signal": action_signal,
         "skill_signal_count": len(skills),
+        "lexical_coverage": round(lexical_coverage, 4),
+        "unsupported_metrics": unsupported_metrics,
     }

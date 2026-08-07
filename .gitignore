@@ -4,12 +4,13 @@ __pycache__/
 *.pyc
 *.egg-info/
 .env
-data/app.db
-data/app.db-*
-data/*.db-shm
-data/*.db-wal
-data/*.sqlite-shm
-data/*.sqlite-wal
+# Runtime databases and SQLite sidecars never belong in source control.
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 data/uploads/
 data/parser-cache/
 data/benchmark-reports/

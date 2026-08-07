@@ -29,6 +29,8 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from app.services.parsing_limits import DocumentLimitError
+
 if TYPE_CHECKING:
     from app.config import Settings
 
@@ -96,6 +98,7 @@ def _group_by_budget(
     elements: list[str],
     max_tokens: int,
     overlap_elements: int,
+    max_groups: int | None = None,
 ) -> list[list[str]]:
     """Group ``elements`` into lists whose combined word-count ≤ max_tokens.
 
@@ -112,11 +115,19 @@ def _group_by_budget(
 
         if element_tokens > max_tokens and not current:
             # Single element exceeds budget — emit it alone (can't split further)
+            if max_groups is not None and len(groups) >= max_groups:
+                raise DocumentLimitError(
+                    f"Document chunking exceeds the configured chunk limit ({max_groups:,})."
+                )
             groups.append([element])
             continue
 
         if current_tokens + element_tokens > max_tokens and current:
             # Flush current group
+            if max_groups is not None and len(groups) >= max_groups:
+                raise DocumentLimitError(
+                    f"Document chunking exceeds the configured chunk limit ({max_groups:,})."
+                )
             groups.append(current)
             # Carry last overlap_elements as context into the next chunk
             if overlap_elements > 0:
@@ -130,6 +141,10 @@ def _group_by_budget(
         current_tokens += element_tokens
 
     if current:
+        if max_groups is not None and len(groups) >= max_groups:
+            raise DocumentLimitError(
+                f"Document chunking exceeds the configured chunk limit ({max_groups:,})."
+            )
         groups.append(current)
 
     return groups
@@ -139,6 +154,7 @@ def chunk_by_token_budget(
     text: str,
     max_tokens: int = 800,
     overlap_paragraphs: int = 1,
+    max_chunks: int | None = None,
 ) -> list[dict]:
     """Chunk ``text`` using a token budget and paragraph boundaries.
 
@@ -168,13 +184,13 @@ def chunk_by_token_budget(
         if _count_tokens(para) > max_tokens:
             sentences = _split_sentences(para)
             # Re-group sentences by budget (no overlap within a paragraph)
-            sentence_groups = _group_by_budget(sentences, max_tokens, 0)
+            sentence_groups = _group_by_budget(sentences, max_tokens, 0, max_chunks)
             for sg in sentence_groups:
                 expanded.append(" ".join(sg))
         else:
             expanded.append(para)
 
-    groups = _group_by_budget(expanded, max_tokens, overlap_paragraphs)
+    groups = _group_by_budget(expanded, max_tokens, overlap_paragraphs, max_chunks)
 
     chunks: list[dict] = []
     search_start = 0  # tracks position in normalized for start_char/end_char
@@ -262,6 +278,7 @@ def chunk_by_sentences(
     window_size: int = 3,
     stride: int = 2,
     min_tokens: int = 8,
+    max_chunks: int | None = None,
 ) -> list[dict]:
     """Sentence-level sliding-window chunker.
 
@@ -290,6 +307,10 @@ def chunk_by_sentences(
         token_count = _count_tokens(chunk_text_val)
 
         if token_count >= min_tokens:
+            if max_chunks is not None and len(chunks) >= max_chunks:
+                raise DocumentLimitError(
+                    f"Document chunking exceeds the configured chunk limit ({max_chunks:,})."
+                )
             first = window[0]
             found_at = normalized.find(first)
             start_char = max(found_at, 0)
@@ -339,7 +360,7 @@ def _detect_section_heading(line: str) -> str | None:
     return None
 
 
-def chunk_by_section(text: str) -> list[dict]:
+def chunk_by_section(text: str, max_chunks: int | None = None) -> list[dict]:
     """Section-aware chunker for resume documents.
 
     Detects canonical section headers and emits one chunk per section.
@@ -378,6 +399,10 @@ def chunk_by_section(text: str) -> list[dict]:
             continue
 
         if _count_tokens(section_text) <= 600:
+            if max_chunks is not None and len(chunks) >= max_chunks:
+                raise DocumentLimitError(
+                    f"Document chunking exceeds the configured chunk limit ({max_chunks:,})."
+                )
             found_at = normalized.find(section_text[:60], search_start)
             start_char = max(found_at, 0)
             end_char = min(start_char + len(section_text), len(normalized))
@@ -392,7 +417,17 @@ def chunk_by_section(text: str) -> list[dict]:
             })
         else:
             # Long section — sub-chunk at paragraph boundaries
-            sub_chunks = chunk_by_token_budget(section_text, max_tokens=400, overlap_paragraphs=1)
+            remaining_chunks = None if max_chunks is None else max_chunks - len(chunks)
+            if remaining_chunks is not None and remaining_chunks <= 0:
+                raise DocumentLimitError(
+                    f"Document chunking exceeds the configured chunk limit ({max_chunks:,})."
+                )
+            sub_chunks = chunk_by_token_budget(
+                section_text,
+                max_tokens=400,
+                overlap_paragraphs=1,
+                max_chunks=remaining_chunks,
+            )
             for sub in sub_chunks:
                 found_at = normalized.find(sub["text"][:60], search_start)
                 start_char = max(found_at, 0)
@@ -414,6 +449,8 @@ def chunk_by_section(text: str) -> list[dict]:
 def chunk_document(
     text: str,
     settings: "Settings",
+    *,
+    max_chunks: int | None = None,
 ) -> list[dict]:
     """Produce chunks using all enabled strategies.
 
@@ -429,7 +466,12 @@ def chunk_document(
     overlap = 1 if settings.chunk_overlap_chars > 0 else 0
 
     # Base: paragraph chunks (always produced)
-    para_chunks = chunk_by_token_budget(text, max_tokens=max_tokens, overlap_paragraphs=overlap)
+    para_chunks = chunk_by_token_budget(
+        text,
+        max_tokens=max_tokens,
+        overlap_paragraphs=overlap,
+        max_chunks=max_chunks,
+    )
     for chunk in para_chunks:
         chunk.setdefault("strategy", "paragraph")
         chunk.setdefault("section", None)
@@ -442,10 +484,11 @@ def chunk_document(
         text,
         window_size=getattr(settings, "sentence_window_size", 3),
         stride=getattr(settings, "sentence_window_stride", 2),
+        max_chunks=max_chunks,
     )
 
     # Section chunks
-    section_chunks = chunk_by_section(text)
+    section_chunks = chunk_by_section(text, max_chunks=max_chunks)
 
     # Combine; paragraph first so chunk_index ordering is stable
     all_chunks = para_chunks + sent_chunks + section_chunks
@@ -457,6 +500,10 @@ def chunk_document(
     for chunk in all_chunks:
         key = chunk["text"].strip()
         if key and key not in seen_texts:
+            if max_chunks is not None and len(unique) >= max_chunks:
+                raise DocumentLimitError(
+                    f"Document chunking exceeds the configured chunk limit ({max_chunks:,})."
+                )
             seen_texts.add(key)
             unique.append(chunk)
 

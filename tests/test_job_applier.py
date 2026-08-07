@@ -1,16 +1,20 @@
 import asyncio
 import base64
 import json
+import socket
+import stat
 from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 import app.main as main_module
 from app.config import Settings
 from app.db import session_scope
 from app.main import create_app
 from app.models import JobApplication, Profile
+from app.schemas import JobApplicationStartRequest
 from app.services import job_applier
 
 
@@ -101,6 +105,60 @@ def test_parse_agent_action_passes_through_reasoning_field() -> None:
         '"action": "fill", "index": 1, "value": "a@example.com"}'
     )
     assert action["reasoning"] == "The email field is empty and matches the profile email."
+
+
+@pytest.mark.parametrize(
+    "unsafe_url",
+    [
+        "file:///etc/passwd",
+        "ftp://example.com/job",
+        "data:text/html,hello",
+        "javascript:alert(1)",
+        "https://user:secret@example.com/job",
+        "http://localhost/job",
+        "http://api.localhost/job",
+        "http://127.0.0.1/job",
+        "http://0.0.0.0/job",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.1.2.3/job",
+        "http://224.0.0.1/job",
+        "http://[::1]/job",
+        "http://[fe80::1]/job",
+    ],
+)
+def test_validate_job_url_rejects_unsafe_schemes_credentials_and_literal_ips(unsafe_url: str) -> None:
+    with pytest.raises(job_applier.UnsafeJobURLError):
+        job_applier.validate_job_url(unsafe_url, resolve_dns=False)
+
+
+def test_validate_job_url_accepts_only_when_every_dns_answer_is_public() -> None:
+    def public_resolver(*_args, **_kwargs):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443)),
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0)),
+        ]
+
+    assert (
+        job_applier.validate_job_url("https://example.com/jobs/1", resolver=public_resolver)
+        == "https://example.com/jobs/1"
+    )
+
+
+def test_validate_job_url_rejects_mixed_public_and_private_dns_answers() -> None:
+    def rebinding_resolver(*_args, **_kwargs):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 443)),
+        ]
+
+    with pytest.raises(job_applier.UnsafeJobURLError):
+        job_applier.validate_job_url("https://example.com/job", resolver=rebinding_resolver)
+
+
+def test_job_application_request_schema_rejects_private_or_credentialed_urls() -> None:
+    for unsafe_url in ("http://127.0.0.1/job", "https://user:pass@example.com/job"):
+        with pytest.raises(ValidationError):
+            JobApplicationStartRequest(job_url=unsafe_url)
 
 
 def test_extract_step_hint_finds_step_of_pattern() -> None:
@@ -248,13 +306,13 @@ def test_build_agent_messages_builds_multimodal_content_with_a_screenshot() -> N
     }
 
 
-def test_redact_messages_for_log_replaces_image_data_keeps_text() -> None:
+def test_redact_messages_for_log_replaces_image_and_user_text() -> None:
     messages = [
         {"role": "system", "content": "You are an agent."},
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": '{"page": {"elements": []}}'},
+                {"type": "text", "text": '{"profile": {"email": "applicant@example.com"}}'},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + ("A" * 5000)}},
             ],
         },
@@ -262,14 +320,18 @@ def test_redact_messages_for_log_replaces_image_data_keeps_text() -> None:
     redacted = job_applier.redact_messages_for_log(messages)
     assert redacted[0] == {"role": "system", "content": "You are an agent."}
     user_content = redacted[1]["content"]
-    assert user_content[0] == {"type": "text", "text": '{"page": {"elements": []}}'}
+    assert "applicant@example.com" not in json.dumps(user_content)
+    assert "user prompt redacted" in user_content[0]["text"]
     assert "AAAA" not in json.dumps(user_content[1])
     assert user_content[1]["type"] == "image_url"
 
 
-def test_redact_messages_for_log_leaves_plain_text_messages_alone() -> None:
-    messages = [{"role": "system", "content": "hi"}, {"role": "user", "content": "plain text prompt"}]
-    assert job_applier.redact_messages_for_log(messages) == messages
+def test_redact_messages_for_log_keeps_system_but_redacts_plain_user_text() -> None:
+    messages = [{"role": "system", "content": "hi"}, {"role": "user", "content": "private@example.com"}]
+    redacted = job_applier.redact_messages_for_log(messages)
+    assert redacted[0] == messages[0]
+    assert "private@example.com" not in redacted[1]["content"]
+    assert "user redacted" in redacted[1]["content"]
 
 
 def test_record_llm_exchange_writes_one_jsonl_line_per_call(tmp_path: Path) -> None:
@@ -280,9 +342,9 @@ def test_record_llm_exchange_writes_one_jsonl_line_per_call(tmp_path: Path) -> N
         application_id="app-1",
         model="qwen3-vl:8b",
         messages=[{"role": "user", "content": "hello"}],
-        raw_response='{"action": "click", "index": 0}',
+        raw_response='{"action": "fill", "index": 0, "value": "private@example.com"}',
         duration_s=1.234,
-        parsed_action={"action": "click", "index": 0},
+        parsed_action={"action": "fill", "index": 0, "value": "private@example.com"},
         parse_error=None,
     )
     job_applier.record_llm_exchange(
@@ -301,11 +363,14 @@ def test_record_llm_exchange_writes_one_jsonl_line_per_call(tmp_path: Path) -> N
     first = json.loads(lines[0])
     assert first["application_id"] == "app-1"
     assert first["model"] == "qwen3-vl:8b"
-    assert first["parsed_action"] == {"action": "click", "index": 0}
+    assert first["parsed_action"] == {"action": "fill", "index": 0, "has_value": True}
+    assert "private@example.com" not in lines[0]
+    assert "model response redacted" in first["raw_response"]
     assert first["parse_error"] is None
     second = json.loads(lines[1])
     assert second["parsed_action"] is None
-    assert second["parse_error"] == "Model response was not valid JSON"
+    assert "parse error redacted" in second["parse_error"]
+    assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
 
 
 def test_record_llm_exchange_creates_parent_directories(tmp_path: Path) -> None:
@@ -325,7 +390,8 @@ def test_record_llm_exchange_creates_parent_directories(tmp_path: Path) -> None:
 
 def test_with_model_reasoning_appends_when_present() -> None:
     detail = job_applier._with_model_reasoning("Clicked <button> 'Apply'", {"reasoning": "It's the only CTA."})
-    assert detail == "Clicked <button> 'Apply' (reasoning: It's the only CTA.)"
+    assert detail == "Clicked <button> 'Apply' (model supplied reasoning)"
+    assert "only CTA" not in detail
 
 
 def test_with_model_reasoning_leaves_detail_alone_when_absent() -> None:
@@ -357,7 +423,6 @@ def test_page_signature_changes_when_a_field_value_changes() -> None:
 def test_find_unique_apply_button_returns_the_only_candidate() -> None:
     page_state = {
         "elements": [
-            {"index": 0, "tag": "input", "type": "text", "label": "Email"},
             {"index": 1, "tag": "button", "type": None, "label": "Easy Apply"},
             {"index": 2, "tag": "button", "type": None, "label": "Save"},
         ]
@@ -383,6 +448,25 @@ def test_find_unique_apply_button_returns_none_when_ambiguous() -> None:
 
 def test_find_unique_apply_button_returns_none_when_no_match() -> None:
     page_state = {"elements": [{"index": 0, "tag": "input", "type": "text", "label": "Email"}]}
+    assert job_applier.find_unique_apply_button(page_state) is None
+
+
+def test_find_unique_apply_button_never_auto_clicks_final_apply_on_a_form() -> None:
+    page_state = {
+        "elements": [
+            {"index": 0, "tag": "input", "type": "email", "label": "Email", "value": "ready@example.com"},
+            {
+                "index": 1,
+                "tag": "button",
+                "type": "submit",
+                "effectiveType": "submit",
+                "label": "Apply",
+                "insideForm": True,
+                "isSubmitControl": True,
+            },
+        ]
+    }
+    assert job_applier.is_submit_like_element(page_state["elements"][1], page_state) is True
     assert job_applier.find_unique_apply_button(page_state) is None
 
 
@@ -417,6 +501,69 @@ def test_select_active_page_ignores_closed_tabs() -> None:
     closed_tab = _FakePage(closed=True)
     context = _FakeContext([original, closed_tab])
     assert job_applier._select_active_page(context, original) is original
+
+
+class _GuardRoute:
+    def __init__(self) -> None:
+        self.continued = False
+        self.aborted_with: str | None = None
+
+    async def continue_(self) -> None:
+        self.continued = True
+
+    async def abort(self, reason: str) -> None:
+        self.aborted_with = reason
+
+
+class _GuardRequest:
+    def __init__(self, url: str, *, navigation: bool = True) -> None:
+        self.url = url
+        self._navigation = navigation
+
+    def is_navigation_request(self) -> bool:
+        return self._navigation
+
+
+class _GuardContext:
+    def __init__(self) -> None:
+        self.handler = None
+
+    async def route(self, pattern: str, handler) -> None:
+        assert pattern == "**/*"
+        self.handler = handler
+
+
+def test_navigation_guard_blocks_private_redirect_destination() -> None:
+    async def scenario() -> None:
+        context = _GuardContext()
+        await job_applier._install_navigation_guard(context)
+        route = _GuardRoute()
+        await context.handler(route, _GuardRequest("http://169.254.169.254/latest/meta-data"))
+        assert route.continued is False
+        assert route.aborted_with == "blockedbyclient"
+
+    asyncio.run(scenario())
+
+
+def test_navigation_guard_allows_public_navigation_and_blocks_private_assets() -> None:
+    async def scenario() -> None:
+        context = _GuardContext()
+        await job_applier._install_navigation_guard(context)
+
+        public_route = _GuardRoute()
+        await context.handler(public_route, _GuardRequest("https://93.184.216.34/jobs/1"))
+        assert public_route.continued is True
+        assert public_route.aborted_with is None
+
+        asset_route = _GuardRoute()
+        await context.handler(
+            asset_route,
+            _GuardRequest("http://127.0.0.1/tracking-pixel", navigation=False),
+        )
+        assert asset_route.continued is False
+        assert asset_route.aborted_with == "blockedbyclient"
+
+    asyncio.run(scenario())
 
 
 def test_strip_flow_exit_elements_removes_back_to_job_posting() -> None:
@@ -571,7 +718,8 @@ def test_build_agent_messages_includes_profile_fields() -> None:
 def test_reject_fill_reason_blocks_overwriting_a_different_existing_value() -> None:
     reason = job_applier.reject_fill_reason("divyesh1099@gmail.com", "123 Main St, Anytown, USA")
     assert reason is not None
-    assert "already has a value" in reason
+    assert "different non-empty value" in reason
+    assert "divyesh" not in reason
 
 
 def test_reject_fill_reason_allows_refilling_with_the_same_value() -> None:
@@ -648,6 +796,236 @@ def test_coerce_to_fillable_action_leaves_real_form_controls_alone() -> None:
         locator = _FakeLocator({"isFormControl": True, "isEditable": False, "role": None, "isNavigationLink": False})
         kind = await job_applier._coerce_to_fillable_action(locator, "fill")
         assert kind == "fill"
+
+    asyncio.run(scenario())
+
+
+class _ExecutionLocator:
+    def __init__(self, live_info: dict) -> None:
+        self.live_info = live_info
+        self.click_count = 0
+
+    async def evaluate(self, _script: str, timeout: int | None = None) -> dict:
+        return self.live_info
+
+    async def click(self, timeout: int | None = None) -> None:
+        self.click_count += 1
+
+
+class _ExecutionPage:
+    def __init__(self, locator: _ExecutionLocator) -> None:
+        self.target = locator
+
+    def locator(self, selector: str) -> _ExecutionLocator:
+        assert selector == '[data-ja-idx="1"]'
+        return self.target
+
+
+def _submit_page_state(*, email: str = "applicant@example.com") -> dict:
+    return {
+        "url": "https://93.184.216.34/apply",
+        "elements": [
+            {"index": 0, "tag": "input", "type": "email", "label": "Email", "value": email},
+            {
+                "index": 1,
+                "tag": "button",
+                "type": "submit",
+                "effectiveType": "submit",
+                "name": "submit",
+                "label": "Submit application",
+                "insideForm": True,
+                "isSubmitControl": True,
+            },
+        ],
+    }
+
+
+def test_execute_action_blocks_an_ordinary_model_click_on_submit() -> None:
+    async def scenario() -> None:
+        locator = _ExecutionLocator(
+            {
+                "tag": "button",
+                "type": "submit",
+                "effectiveType": "submit",
+                "name": "submit",
+                "insideForm": True,
+                "isSubmitControl": True,
+            }
+        )
+        with pytest.raises(job_applier.ActionExecutionError, match="fresh human confirmation"):
+            await job_applier._execute_action(
+                _ExecutionPage(locator),
+                {"action": "click", "index": 1, "reasoning": "Submit application is ready."},
+                None,
+                _submit_page_state(),
+            )
+        assert locator.click_count == 0
+
+    asyncio.run(scenario())
+
+
+def test_execute_action_blocks_custom_final_apply_button_without_native_submit_type() -> None:
+    async def scenario() -> None:
+        state = _submit_page_state()
+        state["elements"][1].update(
+            {
+                "type": "button",
+                "effectiveType": "button",
+                "name": None,
+                "label": "Apply",
+                "isSubmitControl": False,
+            }
+        )
+        locator = _ExecutionLocator(
+            {
+                "tag": "button",
+                "type": "button",
+                "effectiveType": "button",
+                "name": None,
+                "insideForm": True,
+                "isSubmitControl": False,
+            }
+        )
+        with pytest.raises(job_applier.ActionExecutionError, match="fresh human confirmation"):
+            await job_applier._execute_action(
+                _ExecutionPage(locator),
+                {"action": "click", "index": 1, "reasoning": "Apply is the final application action."},
+                None,
+                state,
+            )
+        assert locator.click_count == 0
+
+    asyncio.run(scenario())
+
+
+def test_execute_action_blocks_fill_that_would_be_coerced_to_submit_click() -> None:
+    async def scenario() -> None:
+        locator = _ExecutionLocator(
+            {
+                "tag": "button",
+                "type": "submit",
+                "effectiveType": "submit",
+                "name": "submit",
+                "insideForm": True,
+                "isSubmitControl": True,
+                "isFormControl": False,
+                "isEditable": False,
+                "role": None,
+                "isNavigationLink": False,
+            }
+        )
+        with pytest.raises(job_applier.ActionExecutionError, match="fresh human confirmation"):
+            await job_applier._execute_action(
+                _ExecutionPage(locator),
+                {
+                    "action": "fill",
+                    "index": 1,
+                    "value": "ignored",
+                    "reasoning": "Submit application is ready.",
+                },
+                None,
+                _submit_page_state(),
+            )
+        assert locator.click_count == 0
+
+    asyncio.run(scenario())
+
+
+def test_confirmed_submit_authorization_is_bound_and_single_use() -> None:
+    async def scenario() -> None:
+        state = _submit_page_state()
+        session = job_applier.ApplierSession(application_id="app-submit")
+        pending = job_applier._issue_submit_confirmation(session, state, 1, ttl_seconds=60)
+        session.confirmed_submit_token = pending.token
+        authorization = job_applier._consume_submit_confirmation(session, state, 1)
+        locator = _ExecutionLocator(
+            {
+                "tag": "button",
+                "type": "submit",
+                "effectiveType": "submit",
+                "name": "submit",
+                "insideForm": True,
+                "isSubmitControl": True,
+            }
+        )
+        page = _ExecutionPage(locator)
+        await job_applier._execute_action(
+            page,
+            {"action": "click", "index": 1},
+            None,
+            state,
+            submit_authorization=authorization,
+        )
+        assert locator.click_count == 1
+        with pytest.raises(job_applier.ActionExecutionError, match="reuse"):
+            await job_applier._execute_action(
+                page,
+                {"action": "click", "index": 1},
+                None,
+                state,
+                submit_authorization=authorization,
+            )
+        assert locator.click_count == 1
+
+    asyncio.run(scenario())
+
+
+def test_submit_confirmation_is_rejected_when_form_changes_after_approval() -> None:
+    session = job_applier.ApplierSession(application_id="app-stale")
+    original_state = _submit_page_state(email="before@example.com")
+    pending = job_applier._issue_submit_confirmation(session, original_state, 1, ttl_seconds=60)
+    session.confirmed_submit_token = pending.token
+
+    with pytest.raises(job_applier.ActionExecutionError, match="changed after confirmation"):
+        job_applier._consume_submit_confirmation(
+            session,
+            _submit_page_state(email="changed@example.com"),
+            1,
+        )
+    assert session.pending_submit is None
+    assert session.confirmed_submit_token is None
+
+
+def test_confirm_submit_requires_pending_state_and_cannot_be_replayed() -> None:
+    session = job_applier.ApplierSession(application_id="app-confirm")
+    job_applier._SESSIONS[session.application_id] = session
+    try:
+        with pytest.raises(ValueError, match="No submit control"):
+            job_applier.confirm_submit(session.application_id)
+        job_applier._issue_submit_confirmation(session, _submit_page_state(), 1, ttl_seconds=60)
+        job_applier.confirm_submit(session.application_id)
+        assert session.confirmed_submit_token is not None
+        with pytest.raises(ValueError, match="already been confirmed"):
+            job_applier.confirm_submit(session.application_id)
+    finally:
+        job_applier._SESSIONS.pop(session.application_id, None)
+
+
+def test_execute_action_blocks_private_link_destination_before_click() -> None:
+    async def scenario() -> None:
+        locator = _ExecutionLocator(
+            {
+                "tag": "a",
+                "type": None,
+                "effectiveType": None,
+                "insideForm": False,
+                "isSubmitControl": False,
+            }
+        )
+        state = {
+            "url": "https://93.184.216.34/job",
+            "elements": [
+                {"index": 1, "tag": "a", "label": "Continue", "href": "http://127.0.0.1/admin"}
+            ],
+        }
+        with pytest.raises(job_applier.ActionExecutionError, match="public internet"):
+            await job_applier._execute_action(
+                _ExecutionPage(locator),
+                {"action": "click", "index": 1, "reasoning": "Continue to the next page."},
+                None,
+                state,
+            )
+        assert locator.click_count == 0
 
     asyncio.run(scenario())
 
@@ -775,6 +1153,29 @@ def test_resolve_resume_document_prefers_explicit_id_then_most_recent(tmp_path: 
         session.add(wrong_profile)
         session.flush()
         assert job_applier.resolve_resume_document(session, wrong_profile, document_id="doc-old") is None
+
+
+def test_browser_profile_path_is_stable_per_owner_and_isolated_across_users(tmp_path: Path) -> None:
+    settings = Settings(job_applier_user_data_dir=str(tmp_path / "browser-profiles"))
+    owner_one_profile_a = job_applier.browser_profile_path(
+        settings,
+        user_id="user-secret-one",
+        profile_id="profile-a",
+    )
+    owner_one_profile_b = job_applier.browser_profile_path(
+        settings,
+        user_id="user-secret-one",
+        profile_id="profile-b",
+    )
+    owner_two = job_applier.browser_profile_path(
+        settings,
+        user_id="user-secret-two",
+        profile_id="profile-c",
+    )
+    assert owner_one_profile_a == owner_one_profile_b
+    assert owner_one_profile_a != owner_two
+    assert owner_one_profile_a.parent == tmp_path / "browser-profiles"
+    assert "user-secret-one" not in str(owner_one_profile_a)
 
 
 # --- Route wiring: start/status/resume/confirm-submit/cancel against a stubbed session ---

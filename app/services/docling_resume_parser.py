@@ -7,6 +7,13 @@ from typing import Any
 from app.config import Settings
 from app.services.openai_compat import client_available
 from app.models import Document
+from app.services.parsing import extract_text_from_path
+from app.services.parsing_limits import (
+    DocumentLimitError,
+    ParsingLimits,
+    enforce_extracted_text_limits,
+    parsing_limits_from_settings,
+)
 from app.services.pdf_layout import extract_pdf_layout
 from app.services.resume_parser import (
     DATE_RANGE_PATTERN,
@@ -93,7 +100,7 @@ def _make_block(
     }
 
 
-def _safe_layout(document: Document) -> dict[str, Any]:
+def _safe_layout(document: Document, limits: ParsingLimits) -> dict[str, Any]:
     path = Path(document.storage_path)
     if path.suffix.lower() != ".pdf":
         return {
@@ -106,7 +113,9 @@ def _safe_layout(document: Document) -> dict[str, Any]:
             "links": [],
         }
     try:
-        return extract_pdf_layout(path)
+        return extract_pdf_layout(path, limits=limits)
+    except DocumentLimitError:
+        raise
     except Exception:
         return {
             "parser": "docling_structured_fallback",
@@ -134,17 +143,34 @@ def _build_ephemeral_document(document: Document, extracted_text: str, parser: s
     return working
 
 
-def _collect_docling_lines(docling_document: Any) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+def _collect_docling_lines(
+    docling_document: Any,
+    limits: ParsingLimits,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
     header_lines: list[dict[str, Any]] = []
     section_lines: dict[str, list[dict[str, Any]]] = {}
     section_order: list[str] = []
     current_section: str | None = None
+    item_count = 0
+    extracted_character_count = 0
 
     for item, _level in docling_document.iterate_items():
+        item_count += 1
+        if item_count > limits.max_layout_items:
+            raise DocumentLimitError(
+                "Docling output exceeds the configured layout-item limit "
+                f"({limits.max_layout_items:,})."
+            )
         label = str(getattr(item, "label", "") or "")
         text = _clean_text(getattr(item, "text", "") or "")
         if not text:
             continue
+        extracted_character_count += len(text) + 1
+        if extracted_character_count > limits.max_extracted_text_chars:
+            raise DocumentLimitError(
+                "Docling output exceeds the configured character limit "
+                f"({limits.max_extracted_text_chars:,})."
+            )
 
         line = {
             "text": text,
@@ -309,13 +335,18 @@ def parse_resume_document_with_docling(
             "`pip install docling --extra-index-url https://download.pytorch.org/whl/cpu`."
         ) from exc
 
+    limits = parsing_limits_from_settings(settings)
+    source_path = Path(document.storage_path)
+    extract_text_from_path(source_path, limits=limits)
+
     converter = DocumentConverter()
     docling_document = converter.convert(document.storage_path).document
     docling_text = docling_document.export_to_text()
+    enforce_extracted_text_limits(docling_text, limits)
     working_document = _build_ephemeral_document(document, docling_text, "docling_structured")
-    layout = _safe_layout(working_document)
+    layout = _safe_layout(working_document, limits)
 
-    header_lines, raw_sections, section_order = _collect_docling_lines(docling_document)
+    header_lines, raw_sections, section_order = _collect_docling_lines(docling_document, limits)
     section_blocks = {
         "__header__": _group_header_blocks(header_lines),
         "summary": _group_simple_blocks(raw_sections.get("summary", [])),

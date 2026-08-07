@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>RAGume · Profile Studio</title>
+    <meta name="description" content="Review extracted evidence before it becomes trusted profile memory.">
+    <link rel="stylesheet" href="/assets/styles.css">
+  </head>
+  <body data-page="profile">
+    <div class="app-shell">
+      <nav class="sidebar" aria-label="Main navigation">
+        <a class="brand" href="/">
+          <span class="brand-mark">RG</span>
+          <span class="brand-name">RAGume</span>
+        </a>
+
+        <div class="sidenav">
+          <a class="sidenav-link" href="/">Evidence</a>
+          <a class="sidenav-link is-active" href="/profile" aria-current="page">Profile Studio</a>
+          <a class="sidenav-link" href="/resume">Resume &amp; CV</a>
+          <a class="sidenav-link" href="/job">Job Match</a>
+          <a class="sidenav-link" href="/job-applier">Job Applier</a>
+          <span class="sidenav-sep"></span>
+          <a class="sidenav-link sidenav-dev" href="/benchmarks">Benchmarks</a>
+        </div>
+
+        <div class="sidebar-foot">
+          <div class="sidebar-profile-chip">
+            <div class="sidebar-profile-name" id="current-profile-name">Loading</div>
+            <div class="sidebar-profile-sub" id="current-profile-meta">Review required</div>
+          </div>
+          <div class="sidebar-actions">
+            <button class="sidebar-btn" type="button" id="switch-profile-button">Switch</button>
+            <button class="sidebar-btn sidebar-signout" type="button" id="logout-button">Sign Out</button>
+          </div>
+          <span class="sidebar-user-pill" id="auth-user-pill">Account</span>
+        </div>
+      </nav>
+
+      <main class="main-content">
+        <div class="page-header">
+          <h1>Profile Studio</h1>
+          <p>Parser and AI output stays untrusted until you accept or edit it here.</p>
+        </div>
+
+        <div class="stats-row" aria-label="Review status">
+          <article class="metric-card"><span>Total claims</span><strong class="metric-num" id="studio-total">0</strong></article>
+          <article class="metric-card"><span>Pending</span><strong class="metric-num" id="studio-pending">0</strong></article>
+          <article class="metric-card"><span>Accepted</span><strong class="metric-num" id="studio-accepted">0</strong></article>
+          <article class="metric-card"><span>Rejected</span><strong class="metric-num" id="studio-rejected">0</strong></article>
+        </div>
+
+        <article class="surface">
+          <div class="surface-header">
+            <div>
+              <span class="eyebrow">Step 1</span>
+              <h2>Review extracted claims</h2>
+            </div>
+            <div class="inline-row wrap">
+              <button class="secondary-button" type="button" id="studio-accept-all">Accept eligible claims</button>
+              <button class="primary-button" type="button" id="studio-save">Save canonical profile</button>
+            </div>
+          </div>
+          <p class="subtle" id="studio-message">Loading extracted evidence…</p>
+          <div id="studio-sections" class="claims-list" aria-live="polite"></div>
+        </article>
+
+        <article class="surface">
+          <div class="surface-header">
+            <div>
+              <span class="eyebrow">Step 2</span>
+              <h2>Saved canonical memory</h2>
+            </div>
+            <button class="secondary-button danger-button" type="button" id="studio-reset">Clear canonical profile</button>
+          </div>
+          <p class="subtle">Only this reviewed profile is permitted to generate resume and CV output.</p>
+          <pre class="studio-canonical-preview" id="studio-canonical-preview">No canonical profile has been saved yet.</pre>
+        </article>
+      </main>
+    </div>
+
+    <div class="toast-region" id="toast-region" aria-live="polite"></div>
+    <script type="module" src="/assets/profile.js"></script>
+  </body>
+</html>

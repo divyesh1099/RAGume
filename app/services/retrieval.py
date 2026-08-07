@@ -15,6 +15,8 @@ Public API (backward-compatible):
 
 from __future__ import annotations
 
+import hashlib
+import logging
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
@@ -35,6 +37,9 @@ from app.services.embeddings import (
 from app.services.query_manager import expand_query
 
 
+LOGGER = logging.getLogger("ragume.retrieval")
+
+
 @dataclass
 class RetrievedChunk:
     chunk: Chunk
@@ -52,11 +57,16 @@ _bm25_cache: dict[str, BM25Index] = {}
 
 
 def _corpus_fingerprint(scope_id: str, chunks: list[Chunk]) -> str:
-    """Cheap fingerprint: scope + chunk count + lexicographically last chunk id."""
+    """Content-aware fingerprint so replacements/edits cannot reuse a stale index."""
     if not chunks:
         return f"{scope_id}:0"
-    last_id = max(c.id for c in chunks)
-    return f"{scope_id}:{len(chunks)}:{last_id}"
+    digest = hashlib.blake2s(digest_size=16)
+    for chunk in sorted(chunks, key=lambda item: item.id):
+        digest.update(chunk.id.encode("utf-8", errors="replace"))
+        digest.update(b"\0")
+        digest.update(chunk.text.encode("utf-8", errors="replace"))
+        digest.update(b"\0")
+    return f"{scope_id}:{len(chunks)}:{digest.hexdigest()}"
 
 
 def _get_or_build_bm25(scope_id: str, chunks: list[Chunk]) -> BM25Index:
@@ -199,7 +209,12 @@ def search_chunks(
             }
             sim_scores = batch_cosine_similarity(query_vector, chunk_vectors)
             semantic_ranked = sorted(sim_scores.items(), key=lambda x: x[1], reverse=True)[:top_k_fetch]
-        except Exception:
+        except Exception as exc:
+            LOGGER.warning(
+                "semantic_retrieval_failed scope=%s error=%s",
+                scope_id,
+                exc.__class__.__name__,
+            )
             semantic_ranked = []
 
     # --- RRF fusion ---
@@ -279,7 +294,11 @@ def retrieve_claim_context(
     Concatenates focus_areas as the search query so the BM25 + semantic
     retrievers home in on the sections most relevant to the claim type.
     """
-    focus_query = " ".join(focus_areas or [])
+    focus_query = " ".join(focus_areas or []).strip()
+    if not focus_query:
+        # Default extraction still needs broad, section-oriented evidence even
+        # when an earlier parser did not identify skills/focus areas.
+        focus_query = "experience projects skills education achievements responsibilities"
     return search_chunks(
         session,
         query=focus_query,

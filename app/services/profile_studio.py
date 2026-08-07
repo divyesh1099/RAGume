@@ -107,20 +107,46 @@ def _claim_value_text(section: str, field_name: str, value_json: dict[str, Any])
     return _string_value(value_json)
 
 
-def _claim_source_text(section: str, value_json: dict[str, Any]) -> str | None:
-    if section in {"identity", "skills"}:
-        return _string_value(value_json.get("value") or value_json.get("name")) or None
-    if section == "public_profiles":
-        return _string_value(value_json.get("url")) or None
-    if section in {"work_experience", "projects", "education", "certifications"}:
-        parts = []
-        if value_json.get("summary"):
-            parts.append(_string_value(value_json["summary"]))
-        highlights = [_string_value(item) for item in value_json.get("highlights", []) if _string_value(item)]
-        if highlights:
-            parts.extend(highlights[:2])
-        return " ".join(part for part in parts if part) or None
+def _claim_source_excerpt(document_text: str, section: str, value_json: dict[str, Any]) -> str | None:
+    """Return actual source text around a claim anchor, never the parsed value itself."""
+    key_order = {
+        "identity": ("value",),
+        "skills": ("name",),
+        "public_profiles": ("url",),
+        "work_experience": ("organization", "title", "summary"),
+        "projects": ("name", "summary", "description"),
+        "education": ("institution", "degree", "field_of_study"),
+        "certifications": ("name", "issuer", "credential_id"),
+    }.get(section, ())
+    candidates = [_string_value(value_json.get(key)) for key in key_order]
+    candidates.extend(
+        _string_value(value) for value in (value_json.get("highlights") or [])[:2]
+    )
+    for candidate in candidates:
+        if len(candidate) < 2:
+            continue
+        match = re.search(re.escape(candidate), document_text, flags=re.IGNORECASE)
+        if not match:
+            continue
+        line_start = document_text.rfind("\n", 0, match.start()) + 1
+        line_end = document_text.find("\n", match.end())
+        if line_end < 0:
+            line_end = len(document_text)
+        # Include a small neighboring window for title/company/date records while
+        # keeping the stored excerpt bounded and traceable to the raw document.
+        start = max(0, line_start - 220)
+        end = min(len(document_text), line_end + 220)
+        excerpt = re.sub(r"\s+", " ", document_text[start:end]).strip()
+        return excerpt[:600] or None
     return None
+
+
+def _valid_source_page(value: Any) -> int | None:
+    try:
+        page = int(value)
+    except (TypeError, ValueError):
+        return None
+    return page if page >= 1 else None
 
 
 def _claim_normalized_value(section: str, field_name: str, value_json: dict[str, Any]) -> str:
@@ -258,7 +284,6 @@ def _refresh_claim_derived_fields(claim: StructuredProfileClaim) -> None:
     value_json = dict(claim.value_json or {})
     claim.value_text = _claim_value_text(claim.section, claim.field_name, value_json)
     claim.normalized_value = _claim_normalized_value(claim.section, claim.field_name, value_json)
-    claim.source_text = _claim_source_text(claim.section, value_json)
 
 
 def sync_document_structured_profile_claims(
@@ -334,13 +359,13 @@ def sync_document_structured_profile_claims(
             value_json=stored_value_json,
             value_text=value_text,
             normalized_value=normalized_value,
-            source_text=_claim_source_text(stored_section, stored_value_json),
-            source_page=(
-                int(stored_value_json.get("source_page"))
-                if stored_value_json.get("source_page") is not None
-                else (1 if document.mime_type == "application/pdf" else None)
+            source_text=_claim_source_excerpt(document.extracted_text or "", section, raw_value_json),
+            source_page=_valid_source_page(stored_value_json.get("source_page")),
+            source_bbox=(
+                {"source_block_ids": list(stored_value_json.get("source_block_ids") or [])}
+                if stored_value_json.get("source_block_ids")
+                else {}
             ),
-            source_bbox={"source_block_ids": list(stored_value_json.get("source_block_ids") or [])},
             parser_name=str(parser_name),
             confidence=_claim_confidence(section, field_name, raw_value_json, base_score=base_score),
             resolver_confidence=float(preserved["resolver_confidence"]) if preserved else 0.0,
@@ -689,7 +714,9 @@ def build_structured_profile_review(
         by_section[claim.section].append(serialize_structured_profile_claim(claim, documents.get(claim.document_id)))
 
     extracted_profile = profile_overview_payload(profile, user, source="auto", view=view)
-    fusion = fuse_profile(session, profile, user, view=view, settings=settings)
+    # GET review previews must be read-only: no fusion-table rebuilds and no
+    # model-backed embedding-cache writes during page load.
+    fusion = fuse_profile(session, profile, user, view=view, settings=None, persist=False)
     review_preview_profile = fusion["preview_profile"]
     canonical_profile = profile_overview_payload(profile, user, source="canonical", view=view)
     correction_summary = {
@@ -823,6 +850,8 @@ def accept_all_structured_profile_claims(
         if claim.status in {"rejected", "duplicate"}:
             continue
         if claim.admission_status != "admit":
+            continue
+        if not claim.source_text and not (claim.source_bbox or {}).get("source_block_ids"):
             continue
         if claim.status != "accepted":
             claim.status = "accepted"

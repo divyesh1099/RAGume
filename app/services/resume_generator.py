@@ -10,8 +10,15 @@ if TYPE_CHECKING:
     from app.models import Profile
 
 
-def _auto(profile_data: dict) -> dict:
-    return (profile_data or {}).get("auto") or {}
+def _trusted_profile(profile_data: dict) -> dict:
+    """Return only the user-reviewed canonical profile.
+
+    Parser output lives under ``auto`` and is intentionally excluded here: a
+    generated resume is an externally used artifact, so pending extraction may
+    never be promoted simply because it is complete-looking.
+    """
+    canonical = (profile_data or {}).get("canonical")
+    return canonical if isinstance(canonical, dict) else {}
 
 
 # ---------------------------------------------------------------------------
@@ -543,7 +550,7 @@ def _dedup_bullets(bullets: list, summary: str = "") -> list[str]:
 # ---------------------------------------------------------------------------
 
 def generate_resume_text(profile: "Profile") -> str:
-    auto = _auto(profile.profile_data)
+    auto = _trusted_profile(profile.profile_data)
     identity = auto.get("identity") or {}
     skills = auto.get("skills") or []
     public_profiles = auto.get("public_profiles") or []
@@ -676,7 +683,7 @@ def generate_resume_text(profile: "Profile") -> str:
 def generate_cv_text(profile: "Profile") -> str:
     """CV: resume content plus certifications."""
     base = generate_resume_text(profile)
-    auto = _auto(profile.profile_data)
+    auto = _trusted_profile(profile.profile_data)
     certifications = auto.get("certifications") or []
 
     lines = [base]

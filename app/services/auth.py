@@ -8,10 +8,11 @@ from fastapi import HTTPException, Request
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.models import Profile, User, UserSession
+from app.models import User, UserSession
 
 SESSION_COOKIE_NAME = "rr_session"
 SESSION_TTL_DAYS = 30
+SESSION_LAST_SEEN_WRITE_INTERVAL = dt.timedelta(minutes=5)
 PBKDF2_ITERATIONS = 260_000
 
 
@@ -65,6 +66,13 @@ def _password_digest(password: str, salt: str) -> str:
     return digest.hex()
 
 
+_DUMMY_PASSWORD_SALT = "0" * 32
+_DUMMY_PASSWORD_HASH = (
+    f"{PBKDF2_ITERATIONS}${_DUMMY_PASSWORD_SALT}$"
+    f"{_password_digest('invalid-password-sentinel', _DUMMY_PASSWORD_SALT)}"
+)
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
     digest = _password_digest(password, salt)
@@ -105,7 +113,6 @@ def create_user(session: Session, full_name: str, email: str, password: str) -> 
     if existing is not None:
         raise HTTPException(status_code=409, detail="An account with that email already exists.")
 
-    user_count = session.scalar(select(func.count(User.id))) or 0
     user = User(
         full_name=normalized_name,
         email=normalized_email,
@@ -113,21 +120,15 @@ def create_user(session: Session, full_name: str, email: str, password: str) -> 
     )
     session.add(user)
     session.flush()
-
-    if user_count == 0:
-        unowned_profiles = list(session.scalars(select(Profile).where(Profile.user_id.is_(None))).all())
-        for profile in unowned_profiles:
-            profile.user_id = user.id
-
-    session.commit()
-    session.refresh(user)
     return user
 
 
 def authenticate_user(session: Session, email: str, password: str) -> User:
     normalized_email = normalize_email(email)
     user = session.scalar(select(User).where(func.lower(User.email) == normalized_email))
-    if user is None or not verify_password(password, user.password_hash):
+    password_hash = user.password_hash if user is not None else _DUMMY_PASSWORD_HASH
+    password_matches = verify_password(password, password_hash)
+    if user is None or not password_matches:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     return user
 
@@ -142,23 +143,22 @@ def create_user_session(session: Session, user: User) -> tuple[UserSession, str]
         expires_at=expires_at,
     )
     session.add(user_session)
-    session.commit()
-    session.refresh(user_session)
+    session.flush()
     return user_session, raw_token
 
 
 def get_authenticated_session(session: Session, token: str | None) -> AuthSession:
-    cleanup_expired_sessions(session)
     if not token:
         raise HTTPException(status_code=401, detail="Authentication required.")
 
+    now = utcnow()
     token_hash = hash_session_token(token)
     record = session.scalar(select(UserSession).where(UserSession.token_hash == token_hash))
     if record is None:
         raise HTTPException(status_code=401, detail="Authentication required.")
 
     expires_at = ensure_utc(record.expires_at)
-    if expires_at is not None and expires_at < utcnow():
+    if expires_at is not None and expires_at < now:
         session.delete(record)
         session.commit()
         raise HTTPException(status_code=401, detail="Session expired. Please log in again.")
@@ -169,9 +169,11 @@ def get_authenticated_session(session: Session, token: str | None) -> AuthSessio
         session.commit()
         raise HTTPException(status_code=401, detail="Authentication required.")
 
-    record.last_seen_at = utcnow()
-    session.commit()
-    session.refresh(record)
+    last_seen_at = ensure_utc(record.last_seen_at)
+    if last_seen_at is None or now - last_seen_at >= SESSION_LAST_SEEN_WRITE_INTERVAL:
+        # Avoid turning every authenticated read into a SQLite write transaction.
+        record.last_seen_at = now
+        session.commit()
     return AuthSession(user=user, session=record)
 
 
@@ -189,4 +191,4 @@ def revoke_session(session: Session, token: str | None) -> None:
     if record is None:
         return
     session.delete(record)
-    session.commit()
+    session.flush()

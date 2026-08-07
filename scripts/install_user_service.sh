@@ -9,6 +9,12 @@ TUNNEL_TEMPLATE="$ROOT_DIR/deploy/systemd/ragume-cloudflared.service.template"
 TUNNEL_UNIT="$SYSTEMD_USER_DIR/ragume-cloudflared.service"
 TUNNEL_CONFIG="$ROOT_DIR/deploy/cloudflared/ragume.yml"
 
+if [[ ! -f "$ROOT_DIR/.env" ]]; then
+  echo "Missing $ROOT_DIR/.env. Create it from .env.example before installing the service." >&2
+  exit 1
+fi
+chmod 600 "$ROOT_DIR/.env"
+
 mkdir -p "$SYSTEMD_USER_DIR"
 
 render_template() {
